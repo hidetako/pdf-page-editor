@@ -3,16 +3,19 @@ name: Windows installer
 # main への push: テスト → exe とインストーラーをビルド。app.py の __version__ に対応するタグ vX.Y.Z が
 # まだ無ければ、そのコミットにタグを打って GitHub Releases に公開する（= バージョンを上げてマージすれば自動リリース）。
 # タグ vX.Y.Z の push: そのタグでビルドして Releases に公開（手動リリース用）。
-# 手動実行 (workflow_dispatch): ビルドして Artifacts に残すだけ。
+# 手動実行 (workflow_dispatch)・Pull Request: テストしてビルドし、Artifacts に残すだけ（公開しない）。
+# exe とインストーラーには発行元の電子署名を付ける（Azure Artifact Signing）。
 
 on:
   push:
     branches: ["main"]
     tags: ["v*"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: write
+  id-token: write   # 署名用の Azure ログイン (OIDC)
 
 jobs:
   # GUI E2E は Linux のオフスクリーンで検証する（開発環境と同じ条件で安定）。これが通らなければリリースしない。
@@ -51,6 +54,10 @@ jobs:
   build:
     needs: test-linux
     runs-on: windows-latest
+    environment: signing
+    env:
+      # 外部（フォーク）からの Pull Request は Azure にログインできないので、署名を省く
+      DO_SIGN: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -113,6 +120,30 @@ jobs:
         # hooks/hook-pymupdf.py は、PyMuPDF の付属データ（ONNX モデルなど約 43 MB）を同梱させないための置き換えフック
         run: pyinstaller --noconfirm --clean --onefile --windowed --name PdfPageEditor --icon assets/icon.ico --add-data "assets/icon.ico;assets" --add-data "assets/icons;assets/icons" --additional-hooks-dir hooks --exclude-module pymupdf.layout --exclude-module onnxruntime --exclude-module pymupdf_layout app.py
 
+      # ---- 発行元の署名(Azure Artifact Signing)----
+      # インストーラーとアプリ本体に、発行元の電子署名を付ける。外部からの Pull Request では省く(署名なしで組み立てる)
+      - uses: actions/setup-dotnet@v4
+        if: env.DO_SIGN == 'true'
+        with:
+          dotnet-version: "10.0.x"
+      - name: Azure にログイン(署名用)
+        if: env.DO_SIGN == 'true'
+        uses: azure/login@v2
+        with:
+          # (どれも登録の番号で、鍵ではない。ログインできるのは、このリポジトリの signing 環境からだけ)
+          client-id: 7d21baee-e240-4f02-9100-036b0955a037
+          tenant-id: 22bc728f-532a-4e97-bd16-5c05de6ebdeb
+          subscription-id: 9c006eb8-16ad-45bd-94d2-290ef794c654
+      - name: 署名の道具をそろえる
+        if: env.DO_SIGN == 'true'
+        shell: pwsh
+        run: ./.github/scripts/signing-setup.ps1
+
+      - name: Sign the exe
+        # ここで署名してから、動作確認（self-test）とインストーラー作りに進む（配るものと同じファイルを確かめる）
+        shell: pwsh
+        run: ./.github/scripts/sign-files.ps1 dist\PdfPageEditor.exe
+
       - name: Check exe size
         # 依存パッケージの更新で、気付かないうちに配布サイズが膨らむことがある（1.5.0 で 73 MB → 116 MB になった）。公開は止めず、警告だけ出す
         shell: pwsh
@@ -131,7 +162,14 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "self-test failed (exit code $($p.ExitCode))" }
 
       - name: Build installer (Inno Setup)
-        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.ver.outputs.version }}" installer\PdfPageEditor.iss'
+        # 署名の道具があれば、インストーラーとアンインストーラーにも署名させる
+        shell: pwsh
+        run: |
+          $signArgs = @()
+          if ($env:ISCC_SIGN) { $signArgs = @($env:ISCC_SIGN, '/DSignToolName=artifactsign') }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" @signArgs "/DAppVersion=${{ steps.ver.outputs.version }}" installer\PdfPageEditor.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          ./.github/scripts/sign-files.ps1 -VerifyOnly (Get-ChildItem dist\PdfPageEditor-Setup-*.exe | Select-Object -First 1).FullName
 
       - name: Check that the installer can relaunch the app after an in-app update
         # アプリ内の自動アップデートでは、動いていたアプリ（PyInstaller の 1 ファイル版 exe）の環境変数がインストーラーに引き継がれる。
