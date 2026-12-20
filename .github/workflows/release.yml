@@ -5,6 +5,7 @@ name: Windows installer
 # タグ vX.Y.Z の push: そのタグでビルドして Releases に公開（手動リリース用）。
 # 手動実行 (workflow_dispatch)・Pull Request: テストしてビルドし、Artifacts に残すだけ（公開しない）。
 # exe とインストーラーには発行元の電子署名を付ける（Azure Artifact Signing）。
+# Pull Request のビルドでは署名しない（レビュー前のコードに発行元の署名を付けないため）。
 
 on:
   push:
@@ -54,10 +55,11 @@ jobs:
   build:
     needs: test-linux
     runs-on: windows-latest
-    environment: signing
+    # 署名できるのは signing 環境だけ。Pull Request のビルドは signing 環境に入らず、署名もしない
+    # （レビュー前のコードが、発行元の名前で署名されることがないように）
+    environment: ${{ github.event_name != 'pull_request' && 'signing' || '' }}
     env:
-      # 外部（フォーク）からの Pull Request は Azure にログインできないので、署名を省く
-      DO_SIGN: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      DO_SIGN: ${{ github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
         with:
