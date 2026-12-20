@@ -32,7 +32,7 @@ import ribbon
 from field_ui import FillDialog, RulesDialog
 
 APP_NAME = "PDF Page Editor"
-__version__ = "1.7.1"
+__version__ = "1.7.2"
 
 
 def resource_path(rel: str) -> str:
