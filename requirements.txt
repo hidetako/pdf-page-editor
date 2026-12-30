@@ -4,4 +4,7 @@ PyMuPDF>=1.24,<2.3
 PySide6-Essentials>=6.6
 numpy>=1.26
 truststore>=0.10
+# 電子署名（保存時の PAdES 署名と検証）。cryptography も pyHanko が使う
+pyHanko>=0.25
+cryptography>=42
 pyinstaller>=6.0

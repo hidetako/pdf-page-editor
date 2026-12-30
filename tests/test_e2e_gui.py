@@ -449,8 +449,10 @@ def main():
     dock.del_stamp(); wait()
     assert dock.list.count() == n + 1
     import json
-    with open(lib_path, encoding="utf-8") as f:
-        assert any(s["name"] == "E2E印" for s in json.load(f)["stamps"]), "ライブラリが保存されている"
+    import secure_store
+    raw = open(lib_path, "rb").read()
+    assert secure_store.is_protected(raw) and b"E2E" not in raw, "印影ファイルは保護されていて、平文では読めない"
+    assert any(s["name"] == "E2E印" for s in json.loads(secure_store.read_protected(lib_path))["stamps"]), "ライブラリが保存されている"
     exp = os.path.join(_TMP, "exp.json")
     QFileDialog.getSaveFileName = staticmethod(lambda *a_, **k: (exp, ""))
     dock.export_json(); wait()
@@ -643,7 +645,8 @@ def main():
     assert not b_open.icon().isNull() and b_open.text() == "開く" and "Ctrl+O" in b_open.toolTip()
     # 「ファイル」はメニュー: 開く・保存・印刷・終了 などが並ぶ
     file_items = [x.text() for x in rib.file_menu.actions() if not x.isSeparator()]
-    assert file_items == ["開く", "保存", "名前を付けて保存", "印刷...", "差し替え印刷...", "選択ページを抽出...", "パスワードを設定・解除...", "終了"], file_items
+    assert file_items == ["開く", "保存", "名前を付けて保存", "印刷...", "差し替え印刷...", "選択ページを抽出...", "パスワードを設定・解除...",
+                          "セキュリティ設定...", "署名を確認...", "終了"], file_items
     # ボタンを押すと操作が実行される（開く → ファイルを選ぶ画面）
     asked_open = []
     _real_open_name = QFileDialog.getOpenFileName
@@ -1627,6 +1630,132 @@ def main():
     w8.a_auto_update.trigger(); wait()
     assert not w8.a_auto_update.isChecked() and w8._settings().value("update/check_on_start", type=bool) is False
     assert w8.close()
+
+    step("セキュリティ: 印影ファイルは保護、PIN 付き印鑑は PIN なしで押せない（3 回で記録）、押印・保存は記録、保存すると電子署名、改ざんは検出、設定・記録の画面")
+    import secure_store
+    import signing
+    import security_ui
+    from stamps import StampLibrary
+    sec_pdf = os.path.join(_TMP, "sec.pdf")
+    make_pdf(sec_pdf, 2, "S")
+    w15 = MainWindow(); w15.resize(1400, 900); w15.show(); wait(50)
+    lib = w15.stamp_lib
+    assert lib.path.endswith("stamps.sec") and secure_store.is_protected(open(lib.path, "rb").read()), "印影は保護された形式で保存"
+    w15.open_file(sec_pdf); wait(100)
+    assert w15.sig_label.text() == "" and w15.sig_status == [], "署名の無い PDF"
+    n_log0 = len(w15.audit.read())            # 記録はこの E2E 全体で共有なので、この段階からの件数で見る
+    dock15 = w15.stamp_dock_widget
+    # 編集画面で「押す前に PIN を求める」を ON → PIN 未設定なので設定画面（差し替え）→ PIN が設定される
+    kaku = next(s_ for s_ in lib.stamps if s_.kind == "kaku")
+    dock15.refresh(kaku.id); assert dock15.current_stamp() is kaku
+    def accept_pin_on(self):
+        self.cb_pin.setChecked(True); return QDialog.Accepted
+    stamp_ui.StampEditDialog.exec = accept_pin_on
+    dock15.ask_new_pin = lambda: "2468"
+    dock15.edit_stamp(); wait()
+    kaku = dock15.current_stamp()
+    assert kaku.require_pin and lib.has_pin and lib.verify_pin("2468") and "PIN" in dock15.list.currentItem().text()
+    assert StampLibrary(lib.path).has_pin, "PIN は保護したファイルに保存される"
+    # 押印: PIN を 3 回間違えると押せず、記録に残る。正しい PIN で押せる。有効時間内は聞かれない
+    asked = []
+    w15._ask_pin = lambda purpose, wrong=False: asked.append((purpose, wrong)) or "0000"
+    warned = []
+    QMessageBox.warning = staticmethod(lambda *a_, **k: warned.append(a_[2]))
+    QTest.keyClick(w15, Qt.Key_F2); wait()
+    assert w15.stamp_mode
+    g = w15.view.pix_geometry(); ox, oy, pw, ph = g
+    QTest.mouseClick(w15.view, Qt.LeftButton, Qt.NoModifier, QPoint(int(ox + pw * 0.7), int(oy + ph * 0.2))); wait(100)
+    assert len(asked) == 3 and asked[0] == ("「角印」の押印", False) and asked[2][1] is True
+    assert w15.model.stamps_on_page(0) == [] and warned and "3 回" in warned[-1]
+    w15._ask_pin = lambda purpose, wrong=False: asked.append("ok") or "2468"
+    # 同じ位置を続けて押すとダブルクリック扱いになるので、位置を変える
+    QTest.mouseClick(w15.view, Qt.LeftButton, Qt.NoModifier, QPoint(int(ox + pw * 0.6), int(oy + ph * 0.3))); wait(100)
+    QTest.mouseClick(w15.view, Qt.LeftButton, Qt.NoModifier, QPoint(int(ox + pw * 0.3), int(oy + ph * 0.6))); wait(100)
+    assert len(w15.model.stamps_on_page(0)) == 2 and asked.count("ok") == 1, "有効時間内の 2 回目は PIN を聞かない"
+    QTest.keyClick(w15, Qt.Key_Escape); wait()
+    events = [r["event"] for r in w15.audit.read()[n_log0:]]
+    assert events.count("pin_failed") == 3 and events.count("stamp") == 2 and "pin_set" in events, events
+    last = w15.audit.read()[-1]
+    assert last["stamp"] == "角印" and last["page"] == 1 and last["pin"] is True and last["user"]
+    # PIN 付き印鑑の PNG 保存・印鑑データの書き出しも PIN を求める（有効時間を切らす）
+    w15._pin_ok_until = 0.0
+    cancelled = []
+    w15._ask_pin = lambda purpose, wrong=False: cancelled.append(purpose)
+    png_out = os.path.join(_TMP, "kaku.png"); exp_out = os.path.join(_TMP, "exp_sec.json")
+    QFileDialog.getSaveFileName = staticmethod(lambda *a_, **k: (png_out, ""))
+    dock15.export_png(); dock15.export_json(); wait()
+    assert cancelled == ["「角印」の画像保存", "印鑑データの書き出し"] and not os.path.exists(png_out), "キャンセルすると保存されない"
+    # 保存: 電子署名が付き、押した印影の位置に見える署名、記録に保存が残る、ステータスに「署名: 有効」
+    sec_out = os.path.join(_TMP, "sec_out.pdf")
+    QFileDialog.getSaveFileName = staticmethod(lambda *a_, **k: (sec_out, ""))
+    QTest.keyClick(w15, Qt.Key_S, Qt.ControlModifier | Qt.ShiftModifier); wait(300)
+    assert os.path.exists(sec_out) and not w15.model.modified
+    st = signing.verify_pdf(sec_out, w15.identity)
+    assert len(st) == 1 and st[0].ok and st[0].trusted and st[0].reason == "押印: 角印", [x.summary() for x in st]
+    assert w15.sig_label.text() == "署名: 有効" and "電子署名付き" in w15.statusBar().currentMessage()
+    rec = w15.audit.read()[-1]
+    assert rec["event"] == "save" and rec["signed"] and rec["stamps"] == 2 and rec["sha256"] == secure_store.file_sha256(sec_out)
+    assert w15.identity.exists() and secure_store.is_protected(open(w15.identity.key_path, "rb").read()), "署名鍵は保護して保存"
+    shot(w15, "signed_save")
+    # 署名の確認ダイアログ
+    infos15 = []
+    QMessageBox.information = staticmethod(lambda *a_, **k: infos15.append(a_[2]))
+    w15.a_verify.trigger(); wait()
+    assert "署名は有効です" in infos15[-1] and "押印: 角印" in infos15[-1]
+    # 改ざん（増分更新）して開き直す → 「署名: 変更あり」
+    td = fitz.open(sec_out); td[0].insert_text((72, 500), "改ざん", fontname="japan"); td.save(sec_out, incremental=True, encryption=fitz.PDF_ENCRYPT_KEEP); td.close()
+    w15.open_file(sec_out); wait(150)
+    assert w15.sig_label.text() == "署名: 変更あり" and "変更があります" in w15.statusBar().currentMessage()
+    w15.a_verify.trigger(); wait()
+    assert "署名後に変更があります" in infos15[-1]
+    # 保存し直すと、新しい署名 1 つに付け替わる（古い壊れた署名は残らない）
+    QTest.keyClick(w15, Qt.Key_S, Qt.ControlModifier); wait(300)
+    st = signing.verify_pdf(sec_out, w15.identity)
+    assert len(st) == 1 and st[0].ok and st[0].reason == "保存" and w15.sig_label.text() == "署名: 有効"
+    # セキュリティ設定: 署名 OFF・有効時間 0・署名者名を変える → 保存すると署名なし、証明書は作り直される
+    def accept_security(dlg):
+        if isinstance(dlg, security_ui.SecurityDialog):
+            dlg.cb_sign.setChecked(False); dlg.sp_timeout.setValue(0); dlg.ed_name.setText("E2E 署名者"); dlg.ed_org.setText("E2E 病院")
+            return QDialog.Accepted
+        return QDialog.Rejected
+    w15._exec_dialog = accept_security
+    w15.a_security.trigger(); wait()
+    assert w15._sec()["sign_on_save"] is False and w15._sec()["pin_timeout_min"] == 0
+    assert w15.identity.info()["name"] == "E2E 署名者" and w15.identity.info()["organization"] == "E2E 病院"
+    assert w15.audit.read()[-1]["event"] == "cert_renew"
+    w15.model.rotate([1], 90); wait()
+    QTest.keyClick(w15, Qt.Key_S, Qt.ControlModifier); wait(300)
+    assert signing.verify_pdf(sec_out, w15.identity) == [] and w15.sig_label.text() == "" and not w15.audit.read()[-1]["signed"]
+    # 有効時間 0 → 押すたびに PIN（回転で 2 ページ目が選ばれているので 1 ページ目に戻す）
+    asked.clear()
+    w15._ask_pin = lambda purpose, wrong=False: asked.append(purpose) or "2468"
+    w15.goto(0); wait(100)
+    g = w15.view.pix_geometry(); ox, oy, pw, ph = g
+    QTest.keyClick(w15, Qt.Key_F2); wait()
+    QTest.mouseClick(w15.view, Qt.LeftButton, Qt.NoModifier, QPoint(int(ox + pw * 0.5), int(oy + ph * 0.5))); wait(100)
+    QTest.mouseClick(w15.view, Qt.LeftButton, Qt.NoModifier, QPoint(int(ox + pw * 0.5), int(oy + ph * 0.8))); wait(100)
+    assert len(asked) == 2 and len(w15.model.stamps_on_page(0)) == 2
+    QTest.keyClick(w15, Qt.Key_Escape); wait()
+    # 押印の記録の画面: 行数と無傷の表示、CSV 書き出し
+    dlg = security_ui.AuditLogDialog(w15, w15.audit)
+    n_rec = len(w15.audit.read())
+    assert dlg.table.rowCount() == n_rec and dlg.table.item(0, 1).text() == "押印" and w15.audit.verify() == (True, None)
+    csv_out = os.path.join(_TMP, "log.csv")
+    QFileDialog.getSaveFileName = staticmethod(lambda *a_, **k: (csv_out, ""))
+    dlg._export_csv(); dlg.close()
+    assert sum(1 for _ in open(csv_out, encoding="utf-8-sig")) == n_rec + 1
+    # PIN の設定画面: 今の PIN が違う / 確認が一致しない / 短い → 拒否。正しければ新しい PIN
+    pd = security_ui.PinSetupDialog(w15, True, verify=lib.verify_pin)
+    pd.ed_cur.setText("0000"); pd.ed_new.setText("1357"); pd.ed_new2.setText("1357"); pd._accept(); assert pd.result() != QDialog.Accepted
+    pd.ed_cur.setText("2468"); pd.ed_new2.setText("1358"); pd._accept(); assert pd.result() != QDialog.Accepted
+    pd.ed_new.setText("13"); pd.ed_new2.setText("13"); pd._accept(); assert pd.result() != QDialog.Accepted
+    pd.ed_new.setText("1357"); pd.ed_new2.setText("1357"); pd._accept(); assert pd.result() == QDialog.Accepted and pd.pin() == "1357"
+    # 記録の改ざん検出
+    lines15 = open(w15.audit.path, encoding="utf-8").read().splitlines()
+    with open(w15.audit.path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines15[:3] + lines15[4:]) + "\n")
+    assert w15.audit.verify()[0] is False
+    w15.model.modified = False; assert w15.close()
 
     step("変更なしで開き直し: 確認ダイアログは出ない")
     asked = []

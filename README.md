@@ -51,6 +51,13 @@ Windows 向けの軽量 PDF ビューア + ページ編集 + 電子印鑑ツー�
 - 押印・付箋・書き込みは排他（1 つに入ると他は解除）。Esc でいずれも終了
 - テキスト選択・コピー: 通常モードでページ上をドラッグすると文字を選択（青く強調）。Ctrl+C または右クリック「コピー」でクリップボードへ。文字の上では I ビームカーソル。Esc か余白クリックで解除
 
+### 印鑑のセキュリティ
+- 印影ファイルは、この PC のログインユーザーだけが読める形で保存する（Windows の DPAPI。`%APPDATA%\\PdfPageEditor\\stamps.sec`）。以前の平文 `stamps.json` は最初の起動で移行して消える。別の PC へは「エクスポート」で移す
+- 印鑑ごとに「押す前に PIN を求める」を設定できる（編集画面）。角印・代表者印など、勝手に押されては困る印鑑向け。PIN はハッシュだけ保存し、3 回間違えると取りやめて記録に残る。有効時間（既定 5 分）内は続けて押せる
+- 押印・取り消し・保存・印鑑データの書き出し・PIN の失敗を `stamp_log.jsonl` に記録する（日時・Windows ユーザー・印鑑・ファイル・ページ）。各行が直前の行のハッシュを持ち、書き換えや削除があれば「記録を見る」で分かる。CSV に書き出せる
+- 保存するとき PDF に電子署名（PAdES）を付ける（既定 ON、セキュリティ設定で OFF にできる）。署名後に 1 文字でも変わると、このアプリ（ステータスバーの「署名: 変更あり」）でも Acrobat などでも分かる。この回に押した印影があれば、その位置に見える署名として付く。証明書は自己署名で初回に自動作成（署名者名・組織はセキュリティ設定で変更）。院内で改ざんの有無を確かめる用途向けで、院外への証明力（電子署名法の推定効）はない
+- 開いた PDF の署名は自動で検証し、「ファイル → 署名を確認」で詳細を表示する
+
 ### 追加のインポート経路
 - 「インポート」は JSON / .entstmp のほか、印影画像（PNG/JPG/BMP/GIF/TIFF/WebP、複数可）も受け付け、画像印として登録する。印鑑一覧へのドラッグ&ドロップでも可
 - アプリアイコン: `assets/icon.ico` / `assets/icon.png`（赤い角丸四角に白いリボン状の A。独自デザイン）。ウィンドウ・タスクバー・exe に適用
@@ -61,7 +68,7 @@ Windows 向けの軽量 PDF ビューア + ページ編集 + 電子印鑑ツー�
 
 ## 動作環境
 - Windows 10 / 11 (64bit)、Python 3.10 以上（exe 化後は Python 不要）
-- ライブラリ: PyMuPDF (AGPL-3.0)、PySide6 (LGPL-3.0)
+- ライブラリ: PyMuPDF (AGPL-3.0)、PySide6 (LGPL-3.0)、pyHanko (MIT)、cryptography (Apache-2.0)
 
 ## 押印の手順
 1. 右側「電子印鑑」パネルで印鑑を選ぶ（「新規」「編集」で文字や大きさを変更）
@@ -98,6 +105,9 @@ exe とインストーラーには発行元の電子署名を付けている。�
 - `pdfmodel.py` : PyMuPDF をラップした編集ロジック（Qt 非依存、単体テスト可）
 - `stamps.py`   : 印影の定義・描画・ライブラリ保存（Qt 非依存）
 - `stamp_ui.py` : 印鑑パネルと印鑑編集ダイアログ
+- `secure_store.py` : 印影・署名鍵の保護（DPAPI / 鍵ファイル）、PIN のハッシュ、押印の記録（ハッシュ連鎖）
+- `signing.py` : PDF の電子署名と検証（pyHanko、自己署名証明書）
+- `security_ui.py` : セキュリティ設定・PIN・押印の記録・署名の状態の画面
 - `fonts.py`    : 書き込み用フォントの検出と、埋め込みフォントでの文字の描画（Qt 非依存）
 - `ribbon.py`   : Microsoft 365 風のリボンの部品（タブ、グループ、大きいボタン・小さいボタン、アイコンの読み込み）
 - `write_ui.py` : 「書き込み」タブのリボン（道具・色・太さ・フォントなど）
@@ -109,7 +119,7 @@ exe とインストーラーには発行元の電子署名を付けている。�
 - `app.py`      : PySide6 GUI 本体
 - `installer/PdfPageEditor.iss` : Inno Setup のインストーラー定義
 - `updater.py`   : 自動アップデート（GitHub Releases の確認とダウンロード、Qt 非依存）
-- `tests/test_model.py`, `tests/test_stamps.py`, `tests/test_notes_toc.py`, `tests/test_updater.py`, `tests/test_write.py`, `tests/test_fields.py` : 自動テスト（直接実行）
+- `tests/test_model.py`, `tests/test_stamps.py`, `tests/test_notes_toc.py`, `tests/test_updater.py`, `tests/test_write.py`, `tests/test_fields.py`, `tests/test_security.py` : 自動テスト（直接実行）
 - `tests/test_e2e_gui.py` : GUI の E2E テスト（オフスクリーンで実際の画面を操作。`E2E_SHOTS=出力先` で各段階のスクリーンショットを保存）
 
 ## ライセンス

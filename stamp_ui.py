@@ -85,6 +85,11 @@ class StampEditDialog(QDialog):
         self.cb_recolor.setChecked(self.stamp.recolor)
         self.cb_recolor.setToolTip("ON にすると画像印も上の「印色」で描く。白地は透明、濃淡はそのまま残る。色を選ぶと自動で ON")
         form.addRow("", self.cb_recolor)
+        self.cb_pin = QCheckBox("押す前に PIN を求める（角印・代表者印など）")
+        self.cb_pin.setChecked(self.stamp.require_pin)
+        self.cb_pin.setToolTip("ON にすると、この印鑑を押す・画像で保存する・編集する・削除するときに PIN を求めます。"
+                               "PIN が未設定なら OK を押したときに設定します")
+        form.addRow("セキュリティ", self.cb_pin)
 
         self.preview = QLabel()
         self.preview.setFixedSize(220, 220)
@@ -153,6 +158,7 @@ class StampEditDialog(QDialog):
         s.font_scale = self.sp_font.value()
         s.date_format = self.cb_date.currentData()
         s.recolor = self.cb_recolor.isChecked()
+        s.require_pin = self.cb_pin.isChecked()
         return s
 
     def update_preview(self):
@@ -202,6 +208,11 @@ class StampDock(QWidget):
     def __init__(self, library: StampLibrary, parent=None):
         super().__init__(parent)
         self.lib = library
+        # セキュリティ（MainWindow が差し替える）: pin_gate(目的) -> 許可か、ask_new_pin() -> 新しい PIN か None、audit -> 記録
+        self.pin_gate = lambda purpose: True
+        self.ask_new_pin = lambda: None
+        self.audit = None
+        self.open_security = lambda: None
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
 
@@ -221,10 +232,14 @@ class StampDock(QWidget):
             ("画像から", self.from_image, "スキャンした印影や手書きサインの画像を読み込んで印鑑にする（白地は自動で透過）"),
             ("PNG保存", self.export_png, "選択中の印影を透過 PNG 画像として保存（Excel や Word に貼る用）"),
             ("インポート", self.import_json, "印鑑データ(JSON)、おまかせ電子印鑑の .entstmp、印影画像(PNG/JPG など)を読み込む（複数選択可）。一覧へのドロップでも可"),
-            ("エクスポート", self.export_json, "印鑑データを JSON ファイルに書き出す（バックアップ・別 PC への移行用）"),
+            ("エクスポート", self.export_json, "印鑑データを JSON ファイルに書き出す（バックアップ・別 PC への移行用。PIN 付きの印鑑があれば PIN を求めます）"),
         ]
         for i, (t, fn, tip) in enumerate(btns):
             b = QPushButton(t); b.clicked.connect(fn); b.setToolTip(tip); grid.addWidget(b, i // 4, i % 4)
+        self.btn_security = QPushButton("セキュリティ...")
+        self.btn_security.setToolTip("保存時の電子署名、押印の PIN、押印の記録の設定")
+        self.btn_security.clicked.connect(lambda: self.open_security())
+        grid.addWidget(self.btn_security, 2, 0, 1, 4)
         root.addLayout(grid)
 
         box = QGroupBox("押印設定")
@@ -258,7 +273,8 @@ class StampDock(QWidget):
     def refresh(self, select_id: str | None = None):
         self.list.clear()
         for s in self.lib.stamps:
-            it = QListWidgetItem(QIcon(preview_pixmap(s, 64)), f"{s.name}\n{KINDS.get(s.kind, s.kind).split('（')[0]} {s.size_mm:g}mm")
+            it = QListWidgetItem(QIcon(preview_pixmap(s, 64)), f"{s.name}\n{KINDS.get(s.kind, s.kind).split('（')[0]} {s.size_mm:g}mm"
+                                 + ("  PIN" if s.require_pin else ""))
             it.setData(Qt.UserRole, s.id)
             self.list.addItem(it)
             if select_id == s.id:
@@ -273,18 +289,43 @@ class StampDock(QWidget):
         sid = it.data(Qt.UserRole)
         return next((s for s in self.lib.stamps if s.id == sid), None)
 
+    def _ensure_pin_for(self, s: Stamp) -> bool:
+        """PIN を求める印鑑にするのに PIN が未設定なら、その場で設定してもらう。設定しなければ False。"""
+        if not s.require_pin or self.lib.has_pin:
+            return True
+        pin = self.ask_new_pin()
+        if not pin:
+            QMessageBox.information(self, "PIN", "PIN が設定されなかったので、「押す前に PIN を求める」は OFF のままにします。")
+            s.require_pin = False
+            return False
+        self.lib.set_pin(pin)
+        if self.audit is not None:
+            self.audit.append("pin_set")
+        return True
+
+    def _log(self, event: str, s: Stamp | None = None, **data):
+        if self.audit is not None:
+            if s is not None:
+                data.setdefault("stamp", s.name); data.setdefault("stamp_id", s.id)
+            self.audit.append(event, **data)
+
     def new_stamp(self):
         dlg = StampEditDialog(Stamp(), self)
         if dlg.exec() == QDialog.Accepted:
-            s = dlg.collect(); self.lib.stamps.append(s); self.lib.save(); self.refresh(s.id)
+            s = dlg.collect(); self._ensure_pin_for(s)
+            self.lib.stamps.append(s); self.lib.save(); self.refresh(s.id)
 
     def edit_stamp(self):
         s = self.current_stamp()
         if not s:
             return
+        if s.require_pin and not self.pin_gate(f"「{s.name}」の編集"):
+            return
         dlg = StampEditDialog(s, self)
         if dlg.exec() == QDialog.Accepted:
-            new = dlg.collect()
+            new = dlg.collect(); self._ensure_pin_for(new)
+            if s.require_pin != new.require_pin:
+                self._log("stamp_edit", new, detail=("PIN を求める" if new.require_pin else "PIN を求めない"))
             self.lib.stamps[self.lib.stamps.index(s)] = new
             self.lib.save(); self.refresh(new.id)
 
@@ -299,18 +340,25 @@ class StampDock(QWidget):
         s = self.current_stamp()
         if not s:
             return
+        if s.require_pin and not self.pin_gate(f"「{s.name}」の削除"):
+            return
         if QMessageBox.question(self, "削除", f"「{s.name}」を削除しますか？") == QMessageBox.Yes:
+            if s.require_pin:
+                self._log("stamp_delete", s)
             self.lib.stamps.remove(s); self.lib.save(); self.refresh()
 
     def from_image(self):
         dlg = StampEditDialog(Stamp(name="画像印", kind="image", size_mm=15), self)
         dlg.load_image()
         if dlg.stamp.image_b64 and dlg.exec() == QDialog.Accepted:
-            s = dlg.collect(); self.lib.stamps.append(s); self.lib.save(); self.refresh(s.id)
+            s = dlg.collect(); self._ensure_pin_for(s)
+            self.lib.stamps.append(s); self.lib.save(); self.refresh(s.id)
 
     def export_png(self):
         s = self.current_stamp()
         if not s:
+            return
+        if s.require_pin and not self.pin_gate(f"「{s.name}」の画像保存"):
             return
         path, _ = QFileDialog.getSaveFileName(self, "印影を PNG で保存", f"{s.name}.png", "PNG (*.png)")
         if not path:
@@ -319,6 +367,8 @@ class StampDock(QWidget):
             png = self.render_current(for_export=True)
             with open(path, "wb") as f:
                 f.write(png)
+            if s.require_pin:
+                self._log("export_png", s, file=path)
         except Exception as e:
             QMessageBox.critical(self, "エラー", str(e))
 
@@ -375,9 +425,12 @@ class StampDock(QWidget):
         QMessageBox.information(self, "インポート", msg)
 
     def export_json(self):
+        if self.lib.pin_stamps() and not self.pin_gate("印鑑データの書き出し"):
+            return
         path, _ = QFileDialog.getSaveFileName(self, "印鑑データをエクスポート", "stamps.json", "JSON (*.json)")
         if path:
             self.lib.export(path)
+            self._log("export", file=path, detail=f"{len(self.lib.stamps)} 個")
 
     # ---------------------------------------------------------- 押印
     def settings(self) -> dict:

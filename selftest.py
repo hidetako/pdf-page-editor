@@ -77,6 +77,19 @@ def run(log_path: str | None = None) -> int:
             raise RuntimeError("annotations missing after save")
         if size > 400_000 * max(1, len(available)):
             raise RuntimeError(f"output too large ({size} bytes): fonts were not subset")
+        # 電子署名: まとめた exe の中で、鍵と証明書を作り、署名して、検証できるか（pyHanko・cryptography の同梱を確かめる）
+        import secure_store
+        import signing
+        ident = signing.SigningIdentity(os.path.join(tmp, "identity"))
+        ident.ensure("selftest", "PdfPageEditor")
+        with open(out, "rb") as f:
+            signed = signing.sign_pdf_bytes(f.read(), ident, reason="selftest")
+        status = signing.verify_pdf(signed, ident)
+        if len(status) != 1 or not status[0].ok or not status[0].trusted:
+            raise RuntimeError(f"signature failed: {[s.summary() for s in status]}")
+        if secure_store.unprotect(secure_store.protect(b"x")) != b"x":
+            raise RuntimeError("secure store failed")
+        lines.append(f"signature OK ({secure_store.method()}, {status[0].signer})")
         # 自動アップデートの通信: Windows 自身のしくみ（truststore）で GitHub の証明書を確かめられるか。
         # まとめた exe に truststore が入っていない・証明書を確かめられないなら失敗。ネットワークに出られないだけなら記録だけ
         import updater

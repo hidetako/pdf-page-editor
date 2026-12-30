@@ -258,8 +258,8 @@ class PdfModel:
         out.close()
 
     def stamp(self, index: int, png: bytes, center: tuple[float, float],
-              width_pt: float, height_pt: float) -> None:
-        """表示座標 (回転後) の center を中心に、印影 PNG をページへ直接押印する。"""
+              width_pt: float, height_pt: float) -> int | None:
+        """表示座標 (回転後) の center を中心に、印影 PNG をページへ直接押印する。追加した内容ストリームの xref を返す。"""
         doc = self._require()
         page = doc[index]
         cx, cy = center
@@ -270,8 +270,10 @@ class PdfModel:
         # 押印 1 つにつき内容ストリームが 1 つ追加されるので、その xref を覚えて個別に取り消せるようにする
         page.insert_image(rect * page.derotation_matrix, stream=png, rotate=page.rotation,
                           keep_proportion=True, overlay=True)
-        self._stamp_streams.update(set(page.get_contents()) - before)
+        added = set(page.get_contents()) - before
+        self._stamp_streams.update(added)
         self.modified = True
+        return next(iter(added)) if added else None
 
     def stamps_on_page(self, index: int) -> list[tuple[int, fitz.Rect]]:
         """ページ上にある「このセッションで押した」印影の (ストリーム xref, 表示座標の矩形) 一覧。押した順。"""
@@ -926,17 +928,24 @@ class PdfModel:
         self.modified = True
 
     # ------------------------------------------------------------ 保存
-    def save(self, path: str | None = None) -> str:
+    def save(self, path: str | None = None, signer=None) -> str:
+        """保存する。signer(平文のバイト列) -> 署名済みバイト列 を渡すと、電子署名を付けて保存する
+        （パスワードの暗号化も signer 側で行う）。"""
         self._require()
         target = path or self.path
         if not target:
             raise ValueError("保存先が指定されていません。")
-        _atomic_write(target, self._output_bytes())
+        # 書き直した PDF では以前の署名は必ず無効になる（壊れた署名として警告される）ので、署名の有無にかかわらず取り除く
+        if signer is not None:
+            data = signer(self._output_bytes(encrypt=False, strip_signatures=True))
+        else:
+            data = self._output_bytes(strip_signatures=True)
+        _atomic_write(target, data)
         self.path = target
         self.modified = False
         return target
 
-    def _output_bytes(self) -> bytes:
+    def _output_bytes(self, encrypt: bool = True, strip_signatures: bool = False) -> bytes:
         """保存用のバイト列。パスワード付きで開いた（または設定した）文書は同じパスワードで暗号化し直す。
 
         不要なオブジェクトを取り除く保存（garbage）は、開いている文書の中のオブジェクト番号を振り直してしまう。
@@ -945,7 +954,10 @@ class PdfModel:
         doc = self._require()
         copy = fitz.open(stream=doc.tobytes(garbage=0, deflate=False, encryption=fitz.PDF_ENCRYPT_NONE), filetype="pdf")
         try:
-            if self.password:
+            if strip_signatures:
+                import signing
+                signing.strip_signatures(copy)
+            if self.password and encrypt:
                 return copy.tobytes(garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_AES_256,
                                     user_pw=self.password, owner_pw=self.password, permissions=self.permissions)
             return copy.tobytes(garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_NONE)

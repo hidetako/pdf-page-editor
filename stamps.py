@@ -64,6 +64,7 @@ class Stamp:
     font_scale: float = 1.0        # 文字の大きさ倍率
     image_b64: str = ""            # 画像印の PNG (base64)
     recolor: bool = False          # 画像印を color で塗り直す（白地・濃淡はインク量として扱う）
+    require_pin: bool = False      # 押す・画像保存する・書き出す前に PIN を求める（角印・代表者印など）
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def to_dict(self) -> dict:
@@ -309,30 +310,88 @@ def default_stamps() -> list[Stamp]:
     ]
 
 
+LIBRARY_FILE = "stamps.sec"        # 保護した印影ファイル（DPAPI / ローカル鍵）
+LEGACY_FILE = "stamps.json"        # 1.7 までの平文ファイル（見つけたら保護して置き換える）
+LOG_FILE = "stamp_log.jsonl"       # 押印・保存・PIN の記録
+
+
 class StampLibrary:
+    """印鑑の一覧。ファイルは secure_store で保護して保存する（この PC のこのユーザーだけが読める）。
+
+    PIN は印鑑ごとの「押印時に PIN を要求」のためのもので、ライブラリに 1 つ。ハッシュだけを保存する。
+    """
+
     def __init__(self, path: str | None = None):
-        self.path = path or os.path.join(config_dir(), "stamps.json")
+        self.path = path or os.path.join(config_dir(), LIBRARY_FILE)
         self.stamps: list[Stamp] = []
+        self.pin_record: dict | None = None
+        self.migrated_from: str | None = None   # 平文ファイルから移行したときのパス
         self.load()
 
+    def _legacy_path(self) -> str | None:
+        if os.path.basename(self.path) == LIBRARY_FILE:
+            legacy = os.path.join(os.path.dirname(self.path), LEGACY_FILE)
+            return legacy if os.path.exists(legacy) else None
+        return None
+
     def load(self) -> None:
+        import secure_store
+        legacy = None
         if os.path.exists(self.path):
-            with open(self.path, encoding="utf-8") as f:
+            data = json.loads(secure_store.read_protected(self.path).decode("utf-8"))
+        elif (legacy := self._legacy_path()) is not None:
+            with open(legacy, encoding="utf-8") as f:
                 data = json.load(f)
-            self.stamps = [Stamp.from_dict(d) for d in data.get("stamps", [])]
         else:
             self.stamps = default_stamps()
             self.save()
+            return
+        self.stamps = [Stamp.from_dict(d) for d in data.get("stamps", [])]
+        self.pin_record = data.get("pin") or None
+        if legacy is not None:
+            # 平文のファイルを保護した形に置き換える（元の平文は残さない）
+            self.save()
+            try:
+                os.remove(legacy)
+            except OSError:
+                pass
+            self.migrated_from = legacy
+
+    def _payload(self, stamps: list[Stamp] | None = None, with_pin: bool = True) -> dict:
+        data = {"version": 2, "stamps": [s.to_dict() for s in (stamps if stamps is not None else self.stamps)]}
+        if with_pin and self.pin_record:
+            data["pin"] = self.pin_record
+        return data
 
     def save(self) -> None:
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"version": 1, "stamps": [s.to_dict() for s in self.stamps]}, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        import secure_store
+        secure_store.write_protected(self.path, json.dumps(self._payload(), ensure_ascii=False, indent=2).encode("utf-8"))
+
+    # ---- PIN
+    @property
+    def has_pin(self) -> bool:
+        return bool(self.pin_record)
+
+    def set_pin(self, pin: str | None) -> None:
+        import secure_store
+        self.pin_record = secure_store.hash_pin(pin) if pin else None
+        self.save()
+
+    def verify_pin(self, pin: str) -> bool:
+        import secure_store
+        return secure_store.verify_pin(pin, self.pin_record)
+
+    def pin_stamps(self) -> list[Stamp]:
+        return [s for s in self.stamps if s.require_pin]
+
+    def audit_log(self):
+        import secure_store
+        return secure_store.AuditLog(os.path.join(os.path.dirname(self.path), LOG_FILE))
 
     def export(self, path: str, stamps: list[Stamp] | None = None) -> None:
+        """平文の JSON に書き出す（別 PC への移行用。PIN のハッシュは含めない）。"""
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"version": 1, "stamps": [s.to_dict() for s in (stamps or self.stamps)]}, f, ensure_ascii=False, indent=2)
+            json.dump(self._payload(stamps, with_pin=False), f, ensure_ascii=False, indent=2)
 
     def import_file(self, path: str) -> int:
         """本アプリの JSON、または「おまかせ電子印鑑 for Business」の .entstmp を取り込む。"""
