@@ -13,6 +13,8 @@ from typing import Iterable, Sequence
 
 import pymupdf as fitz  # PyMuPDF
 
+import links
+
 import fonts
 
 _CM_RE = re.compile(r"([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) cm")
@@ -241,6 +243,8 @@ class PdfModel:
             doc.insert_pdf(src)
         else:
             doc.insert_pdf(src, start_at=at)
+        first = doc.page_count - count if at is None or at >= doc.page_count - count else at
+        links.carry_links(src, doc, {i: first + i for i in range(count)})   # 名前付きの行き先のリンクは写らないため
         src.close()
         self.modified = True
         return count
@@ -254,6 +258,7 @@ class PdfModel:
         out = fitz.open()
         for i in idx:
             out.insert_pdf(doc, from_page=i, to_page=i)
+        links.carry_links(doc, out, {i: k for k, i in enumerate(idx)})      # 1 ページずつ写すと、文書内のリンクが消えるため
         _atomic_write(out_path, out.tobytes(garbage=3, deflate=True))
         out.close()
 

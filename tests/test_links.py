@@ -120,7 +120,50 @@ def test_text_and_paths():
     print("  text / paths OK")
 
 
+def test_carry():
+    """抽出・挿入しても、文書内のリンクが同じ場所から同じ行き先へ残る。"""
+    import tempfile
+
+    from pdfmodel import PdfModel
+    tmp = tempfile.mkdtemp()
+    src, out = os.path.join(tmp, "s.pdf"), os.path.join(tmp, "o.pdf")
+
+    def show(d, i):
+        return [(k.kind, k.page, k.y and round(k.y), [round(v) for v in k.rect]) for k in links.page_links(d, i)]
+    for rot, crop in ((0, None), (90, None), (180, "[50 100 500 700]"), (270, "[50 100 500 700]")):
+        d = make_doc(["/Dest[{2}/XYZ 100 442 0]", "/A<</S/URI/URI(https://e.test/)>>", "/Dest[{4}/Fit]", "/A<</S/GoTo/D(s)>>", "/Dest[{0}/Fit]"],
+                     rotate={0: rot, 2: rot, 3: rot})
+        d.xref_set_key(d.pdf_catalog(), "Names", f"<</Dests<</Names[(s)[{d[3].xref} 0 R/XYZ 100 242 0]]>>>>")
+        if crop:
+            for i in (0, 2, 3):
+                d.xref_set_key(d[i].xref, "CropBox", crop)
+        d.save(src)
+        m = PdfModel()
+        m.open(src)
+        want = sorted(show(m.doc, 0), key=str)
+        assert len(want) == 5
+        m.extract([0, 1, 2, 3, 4], out)
+        got = sorted(show(fitz.open(out), 0), key=str)
+        assert [(k[0], k[1], k[2] or 0, k[3]) for k in got] == [(k[0], k[1], k[2] or 0, k[3]) for k in want], (rot, got, want)
+        # 3 ページ目を抜いて抽出: そこへのリンクだけが消え、残りは新しいページ番号へ
+        m.extract([0, 3, 4], out)
+        assert sorted(k[1] for k in show(fitz.open(out), 0)) == [-1, 0, 1, 2], show(fitz.open(out), 0)
+        # 途中・末尾への挿入
+        for at, first in ((None, 2), (1, 1)):
+            m2 = PdfModel()
+            m2.new()
+            m2.doc.new_page(); m2.doc.new_page()
+            m2.insert_file(src, at)
+            got = sorted((k[0], k[1] - first if k[0] == "page" else -1, k[2] or 0, k[3]) for k in show(m2.doc, first))
+            assert got == sorted((k[0], k[1], k[2] or 0, k[3]) for k in want), (rot, at, got, want)
+            assert not links.page_links(m2.doc, 0)
+            m2.undo()
+            assert m2.page_count == 2
+    print("  extract / insert keep links OK")
+
+
 if __name__ == "__main__":
+    test_carry()
     test_internal()
     test_hit_and_rotation()
     test_external()

@@ -164,6 +164,39 @@ def page_links(doc: fitz.Document, index: int) -> list[Link]:
     return out
 
 
+def carry_links(src: fitz.Document, dst: fitz.Document, pages: dict[int, int]) -> int:
+    """ページを別の文書へ写したときに消える、文書内のリンクを付け直す。付け直した数を返す。
+    pages は {src のページ番号: dst のページ番号}。行き先のページを写していないリンクは付けない。"""
+    from signing import display_box_to_pdf
+    n = 0
+    for i, j in pages.items():
+        page = dst[j]
+        for old_link in page.get_links():       # 写ったものも高さが狂うことがあるので、いったん外してすべて付け直す
+            if old_link["kind"] in (fitz.LINK_GOTO, fitz.LINK_NAMED):
+                page.delete_link(old_link)
+        added = []
+        for k in page_links(src, i):
+            if k.kind != "page" or k.page not in pages:
+                continue
+            target = dst[pages[k.page]]
+            where = "null null null"
+            if k.y is not None:
+                x, y, _x, _y = display_box_to_pdf(target, fitz.Rect(0, k.y, 0, k.y))
+                where = f"{x:.2f} {y:.2f} 0"
+            box = " ".join(f"{v:.2f}" for v in display_box_to_pdf(page, k.rect))
+            xref = dst.get_new_xref()
+            dst.update_object(xref, f"<</Type/Annot/Subtype/Link/Rect[{box}]/Border[0 0 0]/Dest[{target.xref} 0 R/XYZ {where}]>>")
+            added.append(xref)
+        if added:
+            kind, val = dst.xref_get_key(page.xref, "Annots")
+            if kind == "xref":          # 注釈の一覧が別のオブジェクトにある形
+                val = dst.xref_object(int(val.split()[0]), compressed=True)
+            old = val.strip()[1:-1] if val.strip().startswith("[") else ""
+            dst.xref_set_key(page.xref, "Annots", "[" + old + " " + " ".join(f"{x} 0 R" for x in added) + "]")
+            n += len(added)
+    return n
+
+
 def link_at(items: list[Link], point: tuple[float, float]) -> Link | None:
     """表示座標 point にあるリンク。重なっていれば、小さいほう（目次の行全体と、その中の番号など）。"""
     p = fitz.Point(*point)
