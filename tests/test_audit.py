@@ -33,6 +33,12 @@ def doc(n=1):
     return d
 
 
+def reopen(path: str) -> fitz.Document:
+    """中身を読み込んでから開く（ファイルを開いたままにすると、Windows では同じ名前に書き直せない）。"""
+    with open(path, "rb") as f:
+        return fitz.open(stream=f.read(), filetype="pdf")
+
+
 def load(d, **kw) -> PdfModel:
     path = os.path.join(_TMP, "in.pdf")
     d.save(path, **kw)
@@ -150,7 +156,7 @@ def test_outline():
     m.remove_toc_entry(4); m.remove_toc_entry(0)
     m.undo(); assert [t for _l, t, _p in m.get_toc()][0] == "A"
     out = os.path.join(_TMP, "toc.pdf"); m.save(out)
-    d2 = fitz.open(out); assert [t for _l, t, _p in d2.get_toc()] == ["A", "A1a", "Web", "新しい（しおり）"] and not d2.is_repaired
+    d2 = reopen(out); assert [t for _l, t, _p in d2.get_toc()] == ["A", "A1a", "Web", "新しい（しおり）"] and not d2.is_repaired
     # 全部消してから足しても使える。回転・切り抜きのあるページでも行き先は先頭
     while m.get_toc():
         m.remove_toc_entry(0)
@@ -185,7 +191,7 @@ def test_extract_and_copy():
     """パスワード付き PDF から抜き出したファイルにも同じパスワードが付く。差し替えて保存した控えは、後日も内容が変わらない。"""
     m = load(doc(3), encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="pw", owner_pw="pw")
     out = os.path.join(_TMP, "ex.pdf"); m.extract([0, 2], out)
-    d = fitz.open(out); assert d.needs_pass and d.authenticate("pw") and d.page_count == 2
+    d = reopen(out); assert d.needs_pass and d.authenticate("pw") and d.page_count == 2
     m = load(doc()); m.add_text_box(0, (50, 50), "2020年1月5日", field=fields.field_spec(fields.default_rules()[0]))
     s = m.snapshot(); assert s.release_fields() == 1 and not s.fields()
     assert s.annots_on_page(0)[0]["text"] == "2020年1月5日" and m.fields()
@@ -407,7 +413,7 @@ def test_log_two_processes():
 
 def all_bytes(path: str) -> bytes:
     """PDF の中のすべてのオブジェクトと中身（圧縮を解いたもの）。"""
-    d = fitz.open(path)
+    d = reopen(path)
     return b"".join(d.xref_object(x).encode() + ((d.xref_stream(x) or b"") if d.xref_is_stream(x) else b"") for x in range(1, d.xref_length()))
 
 
@@ -430,7 +436,7 @@ def fields_of(d) -> list:
 
 
 def test_reorder_keeps_form():
-    m = load(form_doc()); m.reorder([2, 0, 1]); m.save(); d = fitz.open(m.path)
+    m = load(form_doc()); m.reorder([2, 0, 1]); m.save(); d = reopen(m.path)
     assert [t.split()[-1] for t in ([w[4] for w in p.get_text("words") if w[4].startswith("SECRET")][0] for p in d)] == ["SECRET2", "SECRET0", "SECRET1"]
     assert fields_of(d) == [(0, "f2", "VALUE2"), (1, "f0", "VALUE0"), (2, "f1", "VALUE1")]
     assert d.embfile_names() == ["att"] and d[0].get_label() == "i"
@@ -444,8 +450,8 @@ def test_removed_pages_leave_nothing():
     m = load(form_doc()); m.delete([1]); m.save(); data = all_bytes(m.path)
     for word in ("SECRET1", "VALUE1", "ALT1"):
         assert word.encode() not in data and word.encode().hex().encode() not in data.lower(), word
-    assert fields_of(fitz.open(m.path)) == [(0, "f0", "VALUE0"), (1, "f2", "VALUE2")]
-    m = load(form_doc()); out = os.path.join(_TMP, "ex1.pdf"); m.extract([2], out); data = all_bytes(out); d = fitz.open(out)
+    assert fields_of(reopen(m.path)) == [(0, "f0", "VALUE0"), (1, "f2", "VALUE2")]
+    m = load(form_doc()); out = os.path.join(_TMP, "ex1.pdf"); m.extract([2], out); data = all_bytes(out); d = reopen(out)
     for word in ("SECRET0", "SECRET1", "VALUE0", "ALT0", "ATTACHED"):
         assert word.encode() not in data and word.encode().hex().encode() not in data.lower(), word
     assert fields_of(d) == [(0, "f2", "VALUE2")] and d.page_count == 1 and m.page_count == 3
@@ -457,10 +463,10 @@ def test_hidden_layers_stay_hidden():
     def ink(d, i):
         return (np.frombuffer(d[i].get_pixmap(clip=fitz.Rect(60, 260, 300, 310)).samples, np.uint8) < 128).sum()
     m = load(form_doc()); assert ink(m.doc, 0) == 0
-    out = os.path.join(_TMP, "ex2.pdf"); m.extract([1], out); assert ink(fitz.open(out), 0) == 0
+    out = os.path.join(_TMP, "ex2.pdf"); m.extract([1], out); assert ink(reopen(out), 0) == 0
     src = os.path.join(_TMP, "layers.pdf"); form_doc().save(src)
     m2 = load(doc(1)); m2.insert_file(src); assert ink(m2.doc, 1) == 0; m2.insert_file(src, 0); m2.save()
-    assert ink(fitz.open(m2.path), 0) == 0 and ink(fitz.open(m2.path), 4) == 0
+    assert ink(reopen(m2.path), 0) == 0 and ink(reopen(m2.path), 4) == 0
 
 
 def test_shared_images_not_multiplied():
@@ -566,7 +572,7 @@ def test_user_unit():
     """1 目盛りの大きさが違う図面でも、回転したページで押した場所に印影が出る。保存しても図面の大きさは変わらない。"""
     d = doc(); d.xref_set_key(d[0].xref, "UserUnit", "2"); d.xref_set_key(d[0].xref, "Rotate", "90"); m = load(d); png = render_png(default_stamps()[2], dpi=100)
     m.stamp(0, png, (200, 300), 60, 60); r = m.stamps_on_page(0)[0][1]; assert abs(r.x0 - 170) < 1 and abs(r.y0 - 270) < 1, r
-    m.save(); d = fitz.open(m.path); assert d.xref_get_key(d[0].xref, "UserUnit")[1] == "2"
+    m.save(); d = reopen(m.path); assert d.xref_get_key(d[0].xref, "UserUnit")[1] == "2"
 
 
 def test_print_flag():
