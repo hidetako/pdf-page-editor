@@ -5,19 +5,21 @@ PySide6 + PyMuPDF。Windows では build_windows.bat で単一 exe にできる�
 from __future__ import annotations
 
 import datetime
+import html
 import os
 import subprocess
 import sys
+import textwrap
 import time
 import webbrowser
 
 import numpy as np
 import pymupdf as fitz
-from PySide6.QtCore import QEvent, QItemSelectionModel, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import (QAction, QActionGroup, QColor, QDragEnterEvent, QDropEvent, QIcon, QImage,
+from PySide6.QtCore import QEvent, QItemSelectionModel, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon, QImage,
                            QKeySequence, QShortcut, QPainter, QPainterPath, QPen, QPixmap, QPolygonF)
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
-from PySide6.QtWidgets import (QApplication, QColorDialog, QComboBox, QDialog, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
                                QPushButton, QScrollArea, QSplitter, QStatusBar, QToolTip,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -32,11 +34,12 @@ import signing
 from stamps import MM, StampLibrary, config_dir, random_tilt
 import fields
 import fonts
+import links
 import ribbon
 from field_ui import FillDialog, RulesDialog
 
 APP_NAME = "PDF Page Editor"
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 
 def resource_path(rel: str) -> str:
@@ -69,6 +72,12 @@ TOOL_HINTS = {
     "text": "文字: クリックした場所に文字を書き込みます。書いた文字はクリックで直せます（Esc で選択に戻る）",
 }
 INSERT_FILTER = "PDF / 画像 (*.pdf *.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp);;PDF (*.pdf);;画像 (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp)"
+
+
+def literal(text: str) -> str:
+    """PDF から来た文字を、ツールチップやメッセージにそのままの文字として出すための形にする。
+    そのまま渡すと、Qt が中の HTML を解釈して、画像の読み込み（知らないサーバーへの接続）などが起きることがある。"""
+    return "<qt>" + html.escape(text).replace("\n", "<br>") + "</qt>"
 
 
 def app_icon() -> QIcon:
@@ -474,6 +483,9 @@ class MainWindow(QMainWindow):
         self.display_mode = "normal"
         self.auto_toc_panel = True
         self._words_cache: dict[int, list[dict]] = {}
+        self._links_cache: dict[int, list[links.Link]] = {}
+        self._link_back: list[tuple[int, float]] = []       # リンクで移動する前の場所 (ページ, ページ内の相対位置)
+        self._ok_hosts: set[str] = set()                    # 「次から確認しない」にした接続先（アプリを閉じるまで）
         self.sel_page: int | None = None          # テキスト選択中のページ
         self.sel_anchor: tuple[float, float] | None = None
         self.sel_range: tuple[int, int] | None = None   # 選択した単語の範囲 (start, end) 読み順
@@ -691,6 +703,9 @@ class MainWindow(QMainWindow):
         self.a_zoom_100 = act("100%", lambda: self.set_zoom(1.0), "Ctrl+1", "page_fit", "原寸(100%)で表示")
         self.a_prev_page = act("前のページ", lambda: self.goto(self.current - 1), "PgUp", "arrow_circle_up", "前のページを表示")
         self.a_next_page = act("次のページ", lambda: self.goto(self.current + 1), "PgDown", "arrow_circle_down", "次のページを表示")
+        self.a_link_back = act("リンクの前の場所に戻る", self.link_back, "Alt+Left", "arrow_left",
+                               "文書内のリンクで移動する前に見ていた場所へ戻る")
+        self.a_link_back.setEnabled(False)
         # ヘルプ
         self.a_check_update = act("更新を確認...", lambda: self.check_for_update(manual=True), None, "arrow_sync",
                                   "GitHub Releases に新しいバージョンがあるか調べ、あればダウンロードして更新します")
@@ -768,7 +783,7 @@ class MainWindow(QMainWindow):
             if key in self.mode_actions:
                 g.add_large(self.mode_actions[key], short)
         g = view.add_group("ページ移動")
-        g.add_large(self.a_prev_page, "前の\nページ"); g.add_large(self.a_next_page, "次の\nページ")
+        g.add_large(self.a_prev_page, "前の\nページ"); g.add_large(self.a_next_page, "次の\nページ"); g.add_large(self.a_link_back, "前の場所\nに戻る")
         g = view.add_group("パネル")
         g.add_large(self.a_toc_dock, "目次\nパネル"); g.add_large(self.a_stamp_dock, "印鑑\nパネル")
         g.add_column([ribbon.RibbonCheck(self.a_auto_toc, "目次のある PDF では\n自動で目次パネルを開く")])
@@ -827,6 +842,7 @@ class MainWindow(QMainWindow):
             a.setEnabled(has and sel)
         self.a_undo.setEnabled(self.model.can_undo())
         self.a_redo.setEnabled(self.model.can_redo())
+        self.a_link_back.setEnabled(has and bool(self._link_back))
         title = APP_NAME
         if self.model.path:
             title = f"{os.path.basename(self.model.path)}{' *' if self.model.modified else ''} - {APP_NAME}"
@@ -1775,6 +1791,16 @@ class MainWindow(QMainWindow):
             menu.addAction("下線", lambda: self.apply_markup("underline"))
             menu.addAction("取り消し線", lambda: self.apply_markup("strikeout"))
             menu.addSeparator()
+        link = links.link_at(self._links(index), pt)
+        if link is not None:
+            if link.kind == "blocked":
+                menu.addAction("このリンクは開けません").setEnabled(False)
+            else:
+                menu.addAction({"page": f"リンク先（{link.page + 1} ページ）へ移動", "uri": "リンクを開く...",
+                                "file": "リンク先の PDF を開く..."}[link.kind], lambda: self.follow_link(link))
+            if link.kind != "page":
+                menu.addAction("リンク先をコピー", lambda: self._copy_link(link))
+            menu.addSeparator()
         if note is not None:
             menu.addAction("付箋を編集...", lambda: self.edit_note(index, note))
             menu.addAction("付箋の色を変更...", lambda: self.recolor_annot(index, note["xref"]))
@@ -1838,6 +1864,7 @@ class MainWindow(QMainWindow):
         v = self.views[index]
         if self._drag is not None:
             return
+        link = self._link_hit(index, pt)
         if not v.click_mode and not v.draw_mode:
             if self._on_handle(index, pt):
                 v.setCursor(Qt.SizeFDiagCursor)
@@ -1845,22 +1872,151 @@ class MainWindow(QMainWindow):
                 v.setCursor(Qt.SizeAllCursor)
             elif v.text_mode:
                 v.setCursor(Qt.CrossCursor)
+            elif link is not None:
+                v.setCursor(Qt.ForbiddenCursor if link.kind == "blocked" else Qt.PointingHandCursor)
             else:
                 over_text = any(w["rect"].contains(fitz.Point(*pt)) for w in self._words(index))
                 v.setCursor(Qt.IBeamCursor if over_text and annot is None else Qt.ArrowCursor)
         if v.draw_mode:
             QToolTip.hideText()
             return
+        if link is not None:
+            QToolTip.showText(gpos, literal(links.describe(link)), v)
+            return
         if note is None and annot is None:
             QToolTip.hideText()
             return
         if note is not None:
             head = f"【{note['title']}】" if note["title"] else ""
-            QToolTip.showText(gpos, f"{head}{note['text']}", v)
+            QToolTip.showText(gpos, literal(f"{head}{note['text']}"), v)
         else:
             name = f"（{annot['field'].get('name', '')}）" if annot.get("field") else ""
             tip = annot["kind"] + name + (f": {annot['text']}" if annot["text"] else "") + ("（ドラッグで移動）" if annot["movable"] else "")
-            QToolTip.showText(gpos, tip, v)
+            QToolTip.showText(gpos, literal(tip), v)
+
+    # ------------------------------------------------------------ リンク
+    def _links(self, index: int) -> list[links.Link]:
+        if index not in self._links_cache:
+            try:
+                self._links_cache[index] = links.page_links(self.model.doc, index)
+            except Exception:
+                self._links_cache[index] = []
+        return self._links_cache[index]
+
+    def _link_hit(self, index: int, pt: tuple[float, float]) -> links.Link | None:
+        """クリックで開けるリンク。押印・付箋・書き込み・差し替え枠の最中と、付箋や動かせる書き込みの上では、そちらを優先する。"""
+        if self.stamp_mode or self.note_mode or self.field_mode or self.ribbon.isVisible():
+            return None
+        link = links.link_at(self._links(index), pt)
+        if link is None or self._note_hit(index, pt) is not None or self._on_handle(index, pt):
+            return None
+        annot = self._annot_hit(index, pt)
+        return None if annot is not None and annot["movable"] else link
+
+    def follow_link(self, link: links.Link):
+        if link.kind == "page":
+            self._jump(link.page, link.y)
+        elif link.kind == "uri":
+            self._open_uri(link.target)
+        elif link.kind == "file":
+            self._open_linked_pdf(link)
+        else:
+            self.statusBar().showMessage(f"このリンクは開けません: {link.reason}", 6000)
+
+    def _jump(self, page: int, y: float | None):
+        """文書内のリンクの行き先へ。今の場所を覚えておき、Alt+← で戻れるようにする。"""
+        here = self._view_position()
+        if here is not None:
+            self._link_back = (self._link_back + [here])[-50:]
+        h = self.model.doc[page].rect.height or 1
+        self._scroll_to(page, 0.0 if y is None else y / h)
+        self.statusBar().showMessage(f"{page + 1} ページへ移動しました。Alt+← で元の場所に戻れます", 5000)
+
+    def link_back(self):
+        if self._link_back:
+            self._scroll_to(*self._link_back.pop())
+        self._update_actions()
+
+    def _view_position(self) -> tuple[int, float] | None:
+        """画面の上端の場所 (ページ, ページの高さに対する割合)。"""
+        y = self.scroll.verticalScrollBar().value() + PAGE_GAP
+        for v in self.views:
+            top = self._page_top(v.index)
+            if y < top + v.height() + PAGE_GAP:
+                return v.index, (y - top) / max(1, v.height())
+        return None
+
+    def _scroll_to(self, page: int, frac: float):
+        """ページ page の、上から frac（割合）の位置を画面の上端に出す。"""
+        if not (0 <= page < len(self.views)):
+            return
+        self.goto(page)
+        if frac > 0:
+            top = self._page_top(page) + min(1.0, frac) * self.views[page].height()
+            self._pin_current = page
+            self.scroll.verticalScrollBar().setValue(max(0, round(top) - PAGE_GAP))
+            self._scroll_timer.start(30)
+            self._render_visible()
+        self._update_actions()
+
+    def _open_uri(self, uri: str):
+        """Web ページ・メール。PDF に書かれた文字と本当の行き先は違うことがあるので、行き先を見せて確かめてから開く。"""
+        url = QUrl(uri)
+        mail = uri.lower().startswith("mailto:")
+        host = "" if mail else url.host(QUrl.FullyEncoded).lower()
+        if not url.isValid() or not (mail or host):
+            self.statusBar().showMessage("このリンクは開けません: 行き先の書き方が正しくありません", 6000)
+            return
+        if mail:
+            ok = self._confirm_link("メールソフトを開きますか？", f"宛先: {links.clean_text(url.path())}")
+        elif host in self._ok_hosts:
+            ok = True
+        else:
+            ok = self._confirm_link("ブラウザーで次のページを開きますか？",
+                                    f"接続先: {host}\n\n{links.clean_text(uri)}\n\n心当たりのない接続先なら、開かないでください。", host)
+        if ok and not self._launch_url(url):
+            QMessageBox.warning(self, APP_NAME, "リンクを開けませんでした。右クリックの「リンク先をコピー」で行き先をコピーできます。")
+
+    def _confirm_link(self, title: str, detail: str, host: str = "") -> bool:
+        """リンクを開く前の確認（テストではここを差し替える）。host があれば「次から確認しない」を選べる。"""
+        text = title + "\n\n" + "\n".join("\n".join(textwrap.wrap(line, 60)) for line in detail.split("\n"))
+        box = QMessageBox(QMessageBox.Question, APP_NAME, "", QMessageBox.Open | QMessageBox.Cancel, self)
+        box.setTextFormat(Qt.PlainText)     # 行き先の文字を HTML として解釈させない
+        box.setText(text)
+        box.button(QMessageBox.Open).setText("開く")
+        box.button(QMessageBox.Cancel).setText("やめる")
+        box.setDefaultButton(QMessageBox.Cancel)
+        if host:
+            box.setCheckBox(QCheckBox(f"アプリを閉じるまで、{host} は確認しない", box))
+        ok = self._exec_dialog(box) == QMessageBox.Open
+        if ok and host and box.checkBox().isChecked():
+            self._ok_hosts.add(host)
+        return ok
+
+    def _launch_url(self, url: QUrl) -> bool:
+        """既定のブラウザー・メールソフトで開く（テストではここを差し替える）。"""
+        return QDesktopServices.openUrl(url)
+
+    def _open_linked_pdf(self, link: links.Link):
+        path = links.resolve_file(link.target, self.model.path)
+        if path is None:
+            self.statusBar().showMessage("このリンクは開けません: PDF を保存してから開いてください（リンク先は、この PDF のある場所が基準です）", 6000)
+            return
+        if self.model.path and os.path.normcase(os.path.abspath(self.model.path)) == os.path.normcase(path):
+            self._jump(min(link.page, self.model.page_count - 1), None)      # 自分自身へのリンク
+            return
+        if not self._confirm_link("リンク先の PDF を開きますか？（今の PDF は閉じます）", links.clean_text(path)):
+            return
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, APP_NAME, literal(f"リンク先の PDF が見つかりません。\n{links.clean_text(path)}"))
+            return
+        self.open_file(path)
+        if self.model.path == path and link.page > 0:
+            self._scroll_to(min(link.page, self.model.page_count - 1), 0.0)
+
+    def _copy_link(self, link: links.Link):
+        QApplication.clipboard().setText(link.target)
+        self.statusBar().showMessage("リンク先をコピーしました", 4000)
 
     # ------------------------------------------------------------ テキスト選択・コピー
     def _words(self, index: int) -> list[dict]:
@@ -1900,7 +2056,15 @@ class MainWindow(QMainWindow):
 
     def _on_click_released(self, index: int, frac: QPointF, double: bool):
         """ページの上で、動かさずにボタンを離した（= クリック）。ドラッグで何かをした直後は何もしない。"""
-        if self.model.doc is None or not (0 <= index < self.model.page_count) or self._drag_changed:
+        if self.model.doc is None or not (0 <= index < self.model.page_count):
+            return
+        # リンクを先に見る（文字の上のクリックは、その単語の選択にもなって _drag_changed が立つため）
+        link = None if double else self._link_hit(index, self._page_point(index, frac))
+        if link is not None:
+            self.clear_selection()
+            self.follow_link(link)
+            return
+        if self._drag_changed:
             return
         if self.text_mode:
             self._text_click(index, frac)
@@ -2579,6 +2743,9 @@ class MainWindow(QMainWindow):
             self.current = -1
         self.thumbs.blockSignals(False)
         self._words_cache.clear()
+        self._links_cache.clear()
+        if not keep_view:
+            self._link_back.clear()         # ページの並びや数が変わると、覚えた場所がずれるため
         self.sel_page = None; self.sel_range = None; self.selected_text = ""
         self._set_selection_actions(False)
         self._rebuild_views()

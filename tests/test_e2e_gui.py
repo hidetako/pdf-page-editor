@@ -987,7 +987,7 @@ def main():
     assert "この蛍光ペンを削除" in picks[-1] and "文字を編集..." not in picks[-1], picks[-1]
     assert w9.model.annots_on_page(0)[0]["stroke"] == (0.0, 1.0, 0.0)
     mouse_move(w9.view, on_hl); wait(100)
-    assert QToolTip.text().startswith("蛍光ペン") and w9.view.cursor().shape() != Qt.SizeAllCursor, QToolTip.text()
+    assert QToolTip.text().startswith("<qt>蛍光ペン") and w9.view.cursor().shape() != Qt.SizeAllCursor, QToolTip.text()
     # 蛍光ペンはドラッグしても動かない（文字選択にもならない）
     QTest.mousePress(w9.view, Qt.LeftButton, Qt.NoModifier, on_hl); mouse_move(w9.view, QPoint(on_hl.x() + 60, on_hl.y() + 60), Qt.LeftButton); QTest.mouseRelease(w9.view, Qt.LeftButton, Qt.NoModifier, QPoint(on_hl.x() + 60, on_hl.y() + 60)); wait(100)
     assert w9.model.annots_on_page(0)[0]["rect"] == hl["rect"]
@@ -1756,6 +1756,105 @@ def main():
         f.write("\n".join(lines15[:3] + lines15[4:]) + "\n")
     assert w15.audit.verify()[0] is False
     w15.model.modified = False; assert w15.close()
+
+    step("リンク: 文書内は行き先の高さへ移動し Alt+← で戻る。Web・メール・別の PDF は確かめてから開く。危ないリンクは開かない。押印中・書き込み中・文字の選択を邪魔しない")
+    from test_links import make_doc
+    link_dir = os.path.join(_TMP, "links"); os.makedirs(link_dir)
+    link_pdf, other_pdf = os.path.join(link_dir, "main.pdf"), os.path.join(link_dir, "other.pdf")
+    make_pdf(other_pdf, 3, "O")
+    acts = ["/Dest[{2}/XYZ 0 442 0]", "/A<</S/URI/URI(https://example.com/a?b=1&c=2)>>", "/A<</S/URI/URI(mailto:a@example.com)>>",
+            "/A<</S/GoToR/F(other.pdf)/D[1/Fit]>>", "/A<</S/Launch/F(calc.exe)>>", "/A<</S/GoToR/F(none.pdf)/D[0/Fit]>>",
+            "/A<</S/URI/URI(javascript:alert)>>", "/A<</S/URI/URI(http://x.test/<img src=q>)>>"]
+    _d = make_doc(acts)
+    for k in range(len(acts)):
+        _d[0].insert_text((74, 237 + k * 30), f"link{k}", fontsize=14)      # リンクの上に文字がある、ふつうの形
+    _d.save(link_pdf); _d.close()
+    w16 = MainWindow(); w16.resize(1400, 900); w16.show(); wait(50)
+    w16.set_display_mode("normal"); w16.open_file(link_pdf); wait(150)
+
+    def lpos(k, dx=20, page=0):
+        v_ = w16.views[page]; ox_, oy_, pw_, ph_ = v_.pix_geometry(); r_ = w16.model.doc[page].rect
+        return QPoint(int(ox_ + (72 + dx) * pw_ / r_.width), int(oy_ + (232 + k * 30) * ph_ / r_.height))
+
+    def click(k):
+        QTest.mouseClick(w16.views[0], Qt.LeftButton, Qt.NoModifier, lpos(k)); wait(QApplication.doubleClickInterval() + 50)
+
+    opened, confirms = [], []
+    answer = [True]
+    w16._launch_url = lambda url: opened.append(url.toString()) or True
+
+    def link_dialog(dlg):
+        confirms.append(dlg.text()); shot(w16, "link_confirm")
+        return QMessageBox.Open if answer[0] else QMessageBox.Cancel
+    w16._exec_dialog = link_dialog
+    # 乗せると手の形になり、行き先が出る。開けないリンクは禁止の形
+    QTest.mouseMove(w16.views[0], lpos(0)); wait(100)
+    assert w16.views[0].cursor().shape() == Qt.PointingHandCursor and "3 ページへ移動" in QToolTip.text(), QToolTip.text()
+    QTest.mouseMove(w16.views[0], lpos(1)); wait(100)
+    assert "b=1&amp;c=2" in QToolTip.text() and QToolTip.text().startswith("<qt>")
+    QTest.mouseMove(w16.views[0], lpos(4)); wait(100)
+    assert w16.views[0].cursor().shape() == Qt.ForbiddenCursor and "開けません" in QToolTip.text()
+    # 文書内: 3 ページ目の上から 400pt が画面の上端に来る。文字は選択されたまま残らない
+    assert not w16.a_link_back.isEnabled()
+    bar = w16.scroll.verticalScrollBar(); before = bar.value()
+    click(0)
+    want = w16._page_top(2) + w16.views[2].height() * 400 / 842 - appmod.PAGE_GAP
+    assert w16.current == 2 and abs(bar.value() - want) <= 2, (w16.current, bar.value(), want)
+    assert w16.thumbs.currentRow() == 2 and w16.selected_text == "" and not w16.model.modified
+    assert w16.a_link_back.isEnabled()
+    QTest.keyClick(w16, Qt.Key_Left, Qt.AltModifier); wait(100)
+    assert w16.current == 0 and abs(bar.value() - before) <= 2 and not w16.a_link_back.isEnabled(), (w16.current, bar.value(), before)
+    # Web: 接続先を見せて確かめる。やめると開かない。「確認しない」にした接続先は次から聞かない
+    answer[0] = False; click(1)
+    assert len(confirms) == 1 and "接続先: example.com" in confirms[0] and "https://example.com/a?b=1&c=2" in confirms[0] and not opened
+    answer[0] = True; click(1)
+    assert opened == ["https://example.com/a?b=1&c=2"] and len(confirms) == 2
+    def trust(dlg):
+        dlg.checkBox().setChecked(True); return QMessageBox.Open
+    w16._exec_dialog = trust; click(1)
+    w16._exec_dialog = link_dialog; click(1)
+    assert len(opened) == 3 and len(confirms) == 2, "2 回目からは確認なし"
+    click(2)
+    assert opened[-1] == "mailto:a@example.com" and "a@example.com" in confirms[-1]
+    # HTML のタグを含む行き先は、文字のまま出す
+    n_open = len(opened); answer[0] = False; click(7)
+    assert "x.test" in confirms[-1] and len(opened) == n_open
+    # 開けないリンクは、確認も出さず開かない
+    n_conf = len(confirms); answer[0] = True
+    click(4); assert "開けません" in w16.statusBar().currentMessage()
+    click(6); assert len(confirms) == n_conf and len(opened) == n_open and w16.model.path == link_pdf
+    # 見つからない PDF は知らせるだけ
+    warned = []
+    QMessageBox.warning = staticmethod(lambda *a_, **k: warned.append(a_[2]))
+    click(5); assert warned and "見つかりません" in warned[-1] and w16.model.path == link_pdf
+    # ドラッグは今までどおり文字の選択。ダブルクリックで 2 回開かない
+    v0 = w16.views[0]
+    QTest.mousePress(v0, Qt.LeftButton, Qt.NoModifier, lpos(1, 5)); wait()
+    QTest.mouseMove(v0, lpos(2, 25)); wait(); QTest.mouseRelease(v0, Qt.LeftButton, Qt.NoModifier, lpos(2, 25)); wait(100)
+    assert "link1" in w16.selected_text and len(opened) == n_open, w16.selected_text
+    QTest.keyClick(w16, Qt.Key_Escape); wait(QApplication.doubleClickInterval() + 50)
+    QTest.mouseClick(v0, Qt.LeftButton, Qt.NoModifier, lpos(1))
+    QTest.mouseDClick(v0, Qt.LeftButton, Qt.NoModifier, lpos(1)); QTest.mouseRelease(v0, Qt.LeftButton, Qt.NoModifier, lpos(1)); wait(100)
+    assert len(opened) == n_open + 1, "ダブルクリックしても 1 回だけ"
+    n_open = len(opened); wait(QApplication.doubleClickInterval())
+    # 右クリック: 開く・コピー
+    menus = []
+    w16._popup_menu = lambda menu, gpos: menus.append({x.text(): x for x in menu.actions() if not x.isSeparator()}) or menus[-1].get("リンク先をコピー", w16.a_undo).trigger()
+    QApplication.sendEvent(v0, QContextMenuEvent(QContextMenuEvent.Mouse, lpos(1), v0.mapToGlobal(lpos(1)))); wait()
+    assert "リンクを開く..." in menus[-1] and QApplication.clipboard().text() == "https://example.com/a?b=1&c=2"
+    QApplication.sendEvent(v0, QContextMenuEvent(QContextMenuEvent.Mouse, lpos(0), v0.mapToGlobal(lpos(0)))); wait()
+    assert "リンク先（3 ページ）へ移動" in menus[-1]
+    # 押印モード・書き込みタブでは、リンクは開かず、いつもの操作になる
+    w16.stamp_dock_widget.list.setCurrentRow(0); w16.a_stamp.trigger(); wait(100)
+    click(1); assert len(w16.model.stamps_on_page(0)) == 1 and len(opened) == n_open
+    QTest.keyClick(w16, Qt.Key_Escape); wait(50)
+    w16.a_write.trigger(); wait(150); click(0); assert w16.current == 0 and len(opened) == n_open
+    w16.a_write.trigger(); wait(150); click(0); assert w16.current == 2, "書き込みを終えれば、またリンクが使える"
+    # 別の PDF: 確かめてから開き、指定のページへ
+    w16.model.modified = False; w16.goto(0); wait(100); answer[0] = True; click(3)
+    assert os.path.samefile(w16.model.path, other_pdf) and w16.current == 1 and other_pdf in confirms[-1].replace("\n", "")
+    assert not w16.a_link_back.isEnabled()
+    assert w16.close()
 
     step("変更なしで開き直し: 確認ダイアログは出ない")
     asked = []
