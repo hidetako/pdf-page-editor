@@ -274,5 +274,6 @@ def verify_pdf(path_or_bytes, identity: SigningIdentity | None = None, password:
 def display_box_to_pdf(page: fitz.Page, rect: fitz.Rect) -> tuple[float, float, float, float]:
     """表示座標（回転後・左上原点）の矩形を、pyHanko が使う PDF 座標（回転前・左下原点）の箱にする。"""
     r = (rect * page.derotation_matrix).normalize()
-    mb = page.mediabox
-    return (mb.x0 + r.x0, mb.y1 - r.y1, mb.x0 + r.x1, mb.y1 - r.y0)
+    # 表示座標の原点は、切り抜き（CropBox）の左上。切り抜きが無ければページの左上と同じ
+    left, top = page.cropbox.x0, page.mediabox.y1 - page.cropbox.y0
+    return (left + r.x0, top - r.y1, left + r.x1, top - r.y0)

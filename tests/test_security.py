@@ -151,6 +151,17 @@ def test_signing():
     cx, cy = red_center(signed)
     assert abs(cx - 530) < 8 and abs(cy - 130) < 8, (cx, cy)
 
+    # 切り抜き（CropBox）のあるページでも、見える署名は押した場所に出る
+    for rot in (0, 90, 180, 270):
+        d = fitz.open(src)
+        d.xref_set_key(d[0].xref, "CropBox", "[50 100 500 700]")
+        d.xref_set_key(d[0].xref, "Rotate", str(rot))
+        d = fitz.open(stream=d.tobytes(), filetype="pdf")
+        box = signing.display_box_to_pdf(d[0], fitz.Rect(300, 300, 360, 360))
+        cropped = signing.sign_pdf_bytes(d.tobytes(garbage=3), ident, visible={"page": 0, "box": box, "png": png})
+        cx, cy = red_center(cropped)
+        assert abs(cx - 330) < 8 and abs(cy - 330) < 8, (rot, cx, cy)
+
     # 別の証明書: 無傷だが「別の証明書」
     other = signing.SigningIdentity(os.path.join(_TMP, "other"))
     other.ensure("他人")
