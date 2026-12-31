@@ -9,7 +9,9 @@ PDF は外から届くものなので、リンクの行き先は信用しない�
 from __future__ import annotations
 
 import math
+import ntpath
 import os
+import posixpath
 import re
 from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit
@@ -54,6 +56,17 @@ def _fragment_page(fragment: str) -> int:
     return max(0, int(m.group(1)) - 1) if m else 0
 
 
+def _clean_mailto(uri: str) -> str:
+    """mailto: から、宛先・件名・本文・CC・BCC だけを残す（ファイルを添付させる指定などを渡さない）。おかしければ空文字。"""
+    address, _, query = uri[len("mailto:"):].partition("?")
+    if _INVISIBLE_RE.search(unquote(address)):      # 改行を混ぜて、見えない宛先を足す手口
+        return ""
+    keep = [q for q in query.split("&") if q.split("=")[0].lower() in ("to", "cc", "bcc", "subject", "body")]
+    if not address and not any(q.lower().startswith("to=") for q in keep):
+        return ""
+    return "mailto:" + address + ("?" + "&".join(keep) if keep else "")
+
+
 def classify_external(uri: str) -> tuple[str, str, int, str]:
     """文書の外へのリンクを (kind, target, page, reason) にする。"""
     uri = _INVISIBLE_RE.sub("", uri).strip()
@@ -61,10 +74,12 @@ def classify_external(uri: str) -> tuple[str, str, int, str]:
     scheme = m.group(1).lower() if m else ""
     if scheme in SAFE_SCHEMES:
         if scheme == "mailto":
-            ok = len(uri) > len("mailto:")
+            uri = _clean_mailto(uri)
+            ok = bool(uri)
         else:
+            # 「\\」は、ソフトによって「/」と読まれたり読まれなかったりして、接続先を偽るのに使えるので受け付けない
             try:
-                ok = bool(urlsplit(uri).hostname)
+                ok = bool(urlsplit(uri).hostname) and "\\" not in urlsplit(uri).netloc
             except ValueError:
                 ok = False
         return ("uri", uri, -1, "") if ok else ("blocked", uri, -1, "行き先の書き方が正しくありません")
@@ -77,7 +92,7 @@ def classify_external(uri: str) -> tuple[str, str, int, str]:
         if path.lower().startswith("www."):
             return "uri", "http://" + path + (f"#{fragment}" if fragment else ""), -1, ""
     path = unquote(path)
-    if re.match(r"/[A-Za-z]:", path):       # file:///C:/... → C:/...
+    if re.match(r"/([A-Za-z]:|[\\/]{2})", path):       # file:///C:/... → C:/... 、file:///\\server\... → \\server\...
         path = path[1:]
     path = _INVISIBLE_RE.sub("", path)
     if not path:
@@ -107,9 +122,12 @@ def _resolve_internal(doc: fitz.Document, uri: str) -> tuple[int, float | None]:
         return -1, None
     if "dest" in dest or not any(dest.get("to") or ()):     # /Fit など、位置の指定が無いもの（(0, 0) で返る）
         return dest["page"], None
-    # こちらの座標は PDF の座標（左下が原点・回転前）なので、表示座標に直す
+    # こちらの座標は PDF の座標（左下が原点・回転前・切り抜き前）なので、表示座標の高さに直す
     p = doc[dest["page"]]
-    return dest["page"], _finite((fitz.Point(*dest["to"]) * p.transformation_matrix * p.rotation_matrix).y)
+    x, y = dest["to"]
+    box, media = p.cropbox, p.mediabox
+    top = media.y1 - box.y0
+    return dest["page"], _finite({0: top - y, 90: x - box.x0, 180: y - (top - box.height), 270: box.x1 - x}[p.rotation % 360])
 
 
 def page_links(doc: fitz.Document, index: int) -> list[Link]:
@@ -143,15 +161,22 @@ def link_at(items: list[Link], point: tuple[float, float]) -> Link | None:
     return min(hits, key=lambda k: k.rect.width * k.rect.height) if hits else None
 
 
-def resolve_file(target: str, base_path: str | None) -> str | None:
+def resolve_file(target: str, base_path: str | None, windows: bool = os.name == "nt") -> str | None:
     """リンク先の PDF の絶対パス。相対パスは、開いている PDF のフォルダを基準にする。基準が無ければ None。
     ここではファイルの有無を調べない（確認の前に、知らないサーバーへ接続しに行かないため）。"""
+    mod = ntpath if windows else posixpath
     path = target.replace("\\", "/")
+    if windows:
+        # PDF の決まった書き方: /C/docs/a.pdf は C:\docs\a.pdf、/server/share/a.pdf は \\server\share\a.pdf
+        if re.match(r"/[A-Za-z]/", path):
+            path = path[1] + ":" + path[2:]
+        elif re.match(r"/[^/]", path):
+            path = "/" + path
     if re.match(r"[A-Za-z]:/", path) or path.startswith("/"):
-        return os.path.normpath(path)
+        return mod.normpath(path)
     if not base_path:
         return None
-    return os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(base_path)), path))
+    return mod.normpath(mod.join(mod.dirname(base_path if mod.isabs(base_path) else os.path.abspath(base_path)), path))
 
 
 def describe(link: Link) -> str:

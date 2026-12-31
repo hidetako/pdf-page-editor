@@ -76,13 +76,14 @@ def test_external():
     c = links.classify_external
     for ok in ("https://example.com/a?b=1&c=2", "HTTP://example.com", "mailto:a@example.com"):
         assert c(ok) == ("uri", ok, -1, ""), ok
+    assert c("mailto:a@b.c?subject=x&attach=C:/secret&Attachment=y&cc=d@e")[1] == "mailto:a@b.c?subject=x&cc=d@e", "添付の指定は渡さない"
     assert c("file://www.example.com/x#s")[:2] == ("uri", "http://www.example.com/x#s"), "http:// の無い www."
     assert c("file:../b/%E8%B3%87%E6%96%99.pdf#page=3&zoom=nan,0,0") == ("file", "../b/資料.pdf", 2, "")
     assert c("file:///C:/docs/a.PDF")[:3] == ("file", "C:/docs/a.PDF", 0)
     assert c("file://#page=4")[::2] == ("page", 3), "ページ番号だけ"
     for bad in ("javascript:alert(1)", "vbscript:x", "ms-msdt:/id", "data:text/html,x", "ftp://h/x", "search-ms:q", "tel:119",
                 "file:///C:/Windows/System32/calc.exe", "file:calc.exe#page=1", "file:a.pdf.lnk", "file:a.pdf%00.exe", "file:a.bat",
-                "file://server/share/", "https://", "https:///x", "mailto:", "java\nscript:alert(1)", " \tjavascript:x", "C:\\x.exe"):
+                "file://server/share/", "https://", "https:///x", "mailto:", "https://evil.test\\@bank.example/", "mailto:%0d%0aBcc:x@y", "java\nscript:alert(1)", " \tjavascript:x", "C:\\x.exe"):
         assert c(bad)[0] == "blocked", (bad, c(bad))
     print("  external links OK")
 
@@ -95,7 +96,15 @@ def test_text_and_paths():
     want = os.path.join(os.path.abspath(os.sep), "docs", "b.pdf")
     assert links.resolve_file("../b.pdf", base) == want == links.resolve_file("..\\b.pdf", base)
     assert links.resolve_file("b.pdf", None) is None
-    assert links.resolve_file("/x/b.pdf", None) == os.path.normpath("/x/b.pdf")
+    # Windows のパス（どの OS でも確かめられるように windows=True を渡す）
+    win = "C:\\docs\\in\\a.pdf"
+    for target, want in (("../b.pdf", "C:\\docs\\b.pdf"), ("D:\\x\\b.pdf", "D:\\x\\b.pdf"), ("/D/x/b.pdf", "D:\\x\\b.pdf"),
+                         ("\\\\srv\\s\\b.pdf", "\\\\srv\\s\\b.pdf"), ("/srv/s/b.pdf", "\\\\srv\\s\\b.pdf")):
+        assert links.resolve_file(target, win, windows=True) == want, (target, links.resolve_file(target, win, windows=True))
+    assert links.resolve_file("b.pdf", "\\\\srv\\s\\d\\a.pdf", windows=True) == "\\\\srv\\s\\d\\b.pdf"
+    for uri in ("file:///%5C%5Csrv%5Cs%5Cb.pdf", "file:////srv/s/b.pdf", "file:%5C%5Csrv%5Cs%5Cb.pdf"):
+        assert links.resolve_file(links.classify_external(uri)[1], win, windows=True) == "\\\\srv\\s\\b.pdf", uri
+    assert links.resolve_file("/x/b.pdf", None, windows=False) == "/x/b.pdf"
     d = links.describe
     r = fitz.Rect(0, 0, 1, 1)
     assert "3 ページ" in d(links.Link(r, "page", 2)) and "https://h" in d(links.Link(r, "uri", target="https://h"))
