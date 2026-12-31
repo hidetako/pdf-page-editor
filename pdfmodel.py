@@ -5,10 +5,14 @@ PyMuPDF (fitz) をラップし、ページ並べ替え・回転・削除・挿�
 """
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
 import os
 import re
+import sys
 import tempfile
+import unicodedata
 from typing import Iterable, Sequence
 
 import pymupdf as fitz  # PyMuPDF
@@ -16,11 +20,14 @@ import pymupdf as fitz  # PyMuPDF
 import fonts
 import links
 import outline
+import pdfclean
+
+sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))      # PyMuPDF は、深く入れ子になった目次を再帰で読む
 
 _CM_RE = re.compile(r"([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) cm")
 _DA_COLOR_RE = re.compile(r"([-\d.]+) ([-\d.]+) ([-\d.]+) rg")
 _DA_FONT_RE = re.compile(r"/\S+ ([-\d.]+) Tf")
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 MAX_UNDO = 20
 MAX_UNDO_BYTES = 400 * 1024 * 1024   # 元に戻す用の控えの合計がこれを超えたら、古いものから捨てる（最低 MIN_UNDO 回ぶんは残す）
 MIN_UNDO = 3
@@ -68,6 +75,33 @@ class PasswordRequired(PermissionError):
         super().__init__("パスワードが違います。" if wrong else "この PDF はパスワードで保護されています。")
 
 
+def normalize_password(password: str | None) -> str | None:
+    """全角の英数字・半角カナなどを、PDF の規格どおりの形にそろえる。そろえないと、同じパスワードを入れても、
+    ソフトによって（このアプリの署名付き保存と、開くときの間でも）別のものとして扱われる。"""
+    return unicodedata.normalize("NFKC", password) if password else None
+
+
+def _all_or_nothing(edit):
+    """編集の途中でエラーになったら、始める前の状態に戻す（中途半端に変わった文書を、画面に出さず保存もしないように）。"""
+    @functools.wraps(edit)
+    def run(self, *args, **kwargs):
+        self._before = None
+        redo, modified = list(self._redo), self.modified
+        try:
+            return edit(self, *args, **kwargs)
+        except Exception:
+            if self._before is not None:
+                data, added = self._before
+                if added:
+                    self._undo.pop()
+                self._restore(data)
+                self._redo[:], self.modified = redo, modified
+            raise
+        finally:
+            self._before = None
+    return run
+
+
 class PdfModel:
     def __init__(self) -> None:
         self.doc: fitz.Document | None = None
@@ -78,6 +112,10 @@ class PdfModel:
         self._stamp_streams: set[int] = set()   # このセッションで押印した内容ストリームの xref（押印 1 つ = 1 ストリーム）
         self.password: str | None = None        # 開くのに使ったパスワード（保存時に同じパスワードで暗号化し直す）
         self.permissions: int = -1              # PDF の許可ビット（-1 = すべて許可）
+        self.owner_only = False                 # 管理者用のパスワードで開いた（閲覧用のパスワードは別にあり、こちらからは分からない）
+        self._disk: tuple | None = None         # 開いた・保存したときのファイルの日時と大きさ
+        self._before: tuple[bytes, bool] | None = None      # 編集を始める前の状態と、それを _undo に足したか
+        self._group: bool | None = None         # まとめて 1 回分にしている間、最初の控えを取ったか（None はまとめていない）
 
     # ------------------------------------------------------------ 基本
     @property
@@ -94,13 +132,17 @@ class PdfModel:
 
         パスワード付き PDF は PasswordRequired を投げるので、password を付けて開き直す。
         """
+        stat = _file_stat(path)
         with open(path, "rb") as f:
             data = f.read()
-        doc = _open_bytes(data, path, password)
+        doc, level = _open_bytes(data, path, password)
+        pdfclean.hide_user_units(doc)
         self.close()
         self.doc = doc
         self.path = path
-        self.password = password if password else None
+        self._disk = stat
+        self.password = normalize_password(password) if level else None
+        self.owner_only = level == 4
         self.permissions = doc.permissions
         self.modified = False
 
@@ -110,13 +152,23 @@ class PdfModel:
             return []
         return [label for bit, label in _PERMISSION_LABELS if not (self.permissions & bit)]
 
+    def changed_on_disk(self) -> bool:
+        """開いた（または保存した）あとに、ファイルがほかのソフトやほかのウィンドウで書き換えられたか。"""
+        return bool(self.path and self._disk and _file_stat(self.path) not in (None, self._disk))
+
     def set_password(self, password: str | None) -> None:
-        """保存時のパスワードを設定（None / 空で解除）。"""
+        """保存時のパスワードを設定（None / 空で解除）。使えないものは ValueError。"""
         self._require()
-        password = password or None
-        if password == self.password:
+        password = normalize_password(password)
+        if password == self.password and not self.owner_only:
             return
+        if password:
+            if len(password) > 40:
+                raise ValueError("パスワードは 40 文字までにしてください。")
+            if any(ord(c) > 0xFFFF or unicodedata.category(c)[0] in "CZ" and c != " " for c in password):
+                raise ValueError("パスワードに使えない文字（絵文字など）が入っています。")
         self.password = password
+        self.owner_only = False
         if password is None:
             self.permissions = -1
         self.modified = True
@@ -132,6 +184,8 @@ class PdfModel:
         self._stamp_streams.clear()
         self.password = None
         self.permissions = -1
+        self.owner_only = False
+        self._disk = None
 
     def _require(self) -> fitz.Document:
         if self.doc is None:
@@ -149,14 +203,34 @@ class PdfModel:
             raise ValueError("この PDF は中のデータの一部が壊れているため、編集できません（表示と印刷はできます）。\n"
                              "ブラウザーなどで開いて「PDF に印刷」したファイルなら、編集できることがあります。") from e
 
+    @contextlib.contextmanager
+    def one_undo(self):
+        """この中の編集を、まとめて 1 回の「元に戻す」で戻せるようにする。"""
+        self._group = False
+        try:
+            yield
+        finally:
+            self._group = None
+
     def _push_undo(self) -> None:
-        self._undo.append(self._snapshot())
+        data = self._snapshot()
+        self._redo.clear()
+        # 元に戻したあと、使われなくなった番号の押印は忘れる（次に作られる別のものを、印影と取り違えないように）
+        n = self._require().xref_length()
+        self._stamp_streams = {x for x in self._stamp_streams if x < n}
+        self._before = (data, not self._group)
+        if self._group:
+            outline.mend(self.doc)
+            return
+        if self._group is False:
+            self._group = True
+        self._undo.append(data)
         if len(self._undo) > MAX_UNDO:
             self._undo.pop(0)
         # 控えは文書まるごとの写しなので、大きな PDF に手書きを重ねるとメモリを使い切る。合計の大きさでも制限する
         while len(self._undo) > MIN_UNDO and sum(len(b) for b in self._undo) > MAX_UNDO_BYTES:
             self._undo.pop(0)
-        self._redo.clear()
+        outline.mend(self.doc)
 
     def _restore(self, data: bytes) -> None:
         self._require().close()
@@ -182,6 +256,7 @@ class PdfModel:
         self._restore(self._redo.pop())
 
     # ------------------------------------------------------------ 編集
+    @_all_or_nothing
     def reorder(self, new_order: Sequence[int]) -> None:
         """new_order: 現在のページ番号(0始まり)を新しい順に並べたリスト。"""
         doc = self._require()
@@ -190,7 +265,14 @@ class PdfModel:
         if sorted(new_order) != list(range(doc.page_count)):
             raise ValueError("並べ替え順が不正です。")
         self._push_undo()
-        doc.select(list(new_order))
+        # doc.select() は使わない。文書を作り直すので、フォームの入力欄・添付ファイル・ページ番号の表示などが消える
+        pdfclean.flatten_page_attributes(doc)
+        now = list(range(doc.page_count))
+        for to, want in enumerate(new_order):
+            i = now.index(want, to)
+            if i != to:
+                doc.move_page(i, to)
+                now.insert(to, now.pop(i))
         self.modified = True
 
     def move_pages(self, indices: Sequence[int], delta: int) -> list[int]:
@@ -212,6 +294,7 @@ class PdfModel:
         self.reorder(order)
         return [i + delta for i in sel]
 
+    @_all_or_nothing
     def rotate(self, indices: Iterable[int], degrees: int) -> None:
         doc = self._require()
         idx = [i for i in set(indices) if 0 <= i < doc.page_count]
@@ -223,6 +306,7 @@ class PdfModel:
             page.set_rotation((page.rotation + degrees) % 360)
         self.modified = True
 
+    @_all_or_nothing
     def delete(self, indices: Iterable[int]) -> None:
         doc = self._require()
         idx = sorted({i for i in indices if 0 <= i < doc.page_count})
@@ -234,35 +318,35 @@ class PdfModel:
         doc.delete_pages(idx)
         self.modified = True
 
+    @_all_or_nothing
     def insert_file(self, src_path: str, at: int | None = None, password: str | None = None) -> int:
         """PDF または画像を at の位置（None なら末尾）に挿入。挿入ページ数を返す。
         パスワード付き PDF は PasswordRequired を投げるので、password を付けて呼び直す。"""
         doc = self._require()
         ext = os.path.splitext(src_path)[1].lower()
         if ext in IMAGE_EXTS:
-            img = fitz.open(src_path)
-            src = fitz.open("pdf", img.convert_to_pdf())
-            img.close()
+            src = _image_pdf(src_path)
         else:
             with open(src_path, "rb") as f:
-                src = _open_bytes(f.read(), src_path, password)
-        count = src.page_count
-        if count == 0:
-            src.close()
-            raise ValueError("ページがありません。")
-        self._push_undo()
-        modified = self.modified
+                src, _level = _open_bytes(f.read(), src_path, password)
         try:
+            count = src.page_count
+            if count == 0:
+                raise ValueError("ページがありません。")
+            self._push_undo()
+            pdfclean.hide_user_units(src)
+            pdfclean.mark_layers(src)
+            before = doc.xref_length()
             if at is None or at >= doc.page_count:
                 doc.insert_pdf(src)
             else:
                 doc.insert_pdf(src, start_at=at)
             first = doc.page_count - count if at is None or at >= doc.page_count - count else at
             links.carry_links(src, doc, {i: first + i for i in range(count)})   # 名前付きの行き先のリンクは写らないため
-        except Exception:           # 挿入する側が壊れていて途中で止まったら、挿入する前に戻す
-            self._restore(self._undo.pop())
-            self.modified = modified
-            raise
+            if pdfclean.adopt_layers(doc, before):
+                # 重ね合わせの表示・非表示は開くときに読まれるので、開き直す
+                self.doc = fitz.open(stream=doc.tobytes(garbage=0, deflate=False), filetype="pdf")
+                doc.close()
         finally:
             src.close()
         self.modified = True
@@ -274,15 +358,24 @@ class PdfModel:
         idx = sorted({i for i in indices if 0 <= i < doc.page_count})
         if not idx:
             raise ValueError("抽出するページが選択されていません。")
-        out = fitz.open()
-        for i in idx:
-            out.insert_pdf(doc, from_page=i, to_page=i)
-        links.carry_links(doc, out, {i: k for k, i in enumerate(idx)})      # 1 ページずつ写すと、文書内のリンクが消えるため
-        import signing
-        signing.strip_signatures(out)       # 一部のページだけになった時点で、元の署名は成り立たない
-        _atomic_write(out_path, signer(self._to_bytes(out, encrypt=False)) if signer is not None else self._to_bytes(out))
-        out.close()
+        # 複製からほかのページを消す。1 ページずつ新しい文書へ写すと、重ね合わせ（非表示の層）の設定や入力欄が失われ、
+        # 何ページもで共有している画像がページの数だけ増える
+        out = fitz.open(stream=doc.tobytes(garbage=0, deflate=False, encryption=fitz.PDF_ENCRYPT_NONE), filetype="pdf")
+        try:
+            pdfclean.drop_document_data(out)    # 目次・添付ファイル・題名など、文書全体のものは持ち出さない
+            keep = set(idx)
+            drop = [i for i in range(out.page_count) if i not in keep]
+            if drop:
+                out.delete_pages(drop)
+            links.carry_links(doc, out, {i: k for k, i in enumerate(idx)})
+            import signing
+            signing.strip_signatures(out)       # 一部のページだけになった時点で、元の署名は成り立たない
+            data = self._to_bytes(out, encrypt=signer is None)
+        finally:
+            out.close()
+        _atomic_write(out_path, signer(data) if signer is not None else data)
 
+    @_all_or_nothing
     def stamp(self, index: int, png: bytes, center: tuple[float, float],
               width_pt: float, height_pt: float) -> int | None:
         """表示座標 (回転後) の center を中心に、印影 PNG をページへ直接押印する。追加した内容ストリームの xref を返す。"""
@@ -331,6 +424,7 @@ class PdfModel:
         hits = [x for x, r in self.stamps_on_page(index) if r.contains(fitz.Point(*point))]
         return hits[-1] if hits else None
 
+    @_all_or_nothing
     def remove_stamp(self, index: int, xref: int) -> None:
         """押印 1 つを取り消す（Undo 可）。"""
         doc = self._require()
@@ -366,6 +460,7 @@ class PdfModel:
         hits = [n for n in self.notes_on_page(index) if n["rect"].contains(pt)]
         return hits[-1] if hits else None
 
+    @_all_or_nothing
     def add_note(self, index: int, point: tuple[float, float], text: str, title: str = "") -> int:
         """表示座標 point を左上として付箋を置く。注釈の xref を返す。"""
         doc = self._require()
@@ -378,6 +473,7 @@ class PdfModel:
         self.modified = True
         return annot.xref
 
+    @_all_or_nothing
     def update_note(self, index: int, xref: int, text: str) -> None:
         doc = self._require()
         page = doc[index]
@@ -391,6 +487,7 @@ class PdfModel:
                 return
         raise ValueError("付箋が見つかりません。")
 
+    @_all_or_nothing
     def remove_note(self, index: int, xref: int) -> None:
         doc = self._require()
         page = doc[index]
@@ -467,11 +564,11 @@ class PdfModel:
             out.append(d)
         return out
 
-    def annot_at(self, index: int, point: tuple[float, float], pad: float = 0.0) -> dict | None:
+    def annot_at(self, index: int, point: tuple[float, float], pad: float = 0.0, items: list[dict] | None = None) -> dict | None:
         """表示座標 point にある注釈（重なっていれば後のもの）。無ければ None。"""
         pt = fitz.Point(*point)
         hits = []
-        for a in self.annots_on_page(index):
+        for a in self.annots_on_page(index) if items is None else items:
             r = fitz.Rect(a["rect"])
             r.x0 -= pad; r.y0 -= pad; r.x1 += pad; r.y1 += pad
             if r.contains(pt):
@@ -491,6 +588,7 @@ class PdfModel:
         raise ValueError("注釈が見つかりません。")
 
     # ---- 追加
+    @_all_or_nothing
     def add_markup(self, index: int, kind: str, rects: Sequence, color: tuple[float, float, float] | None = None) -> int:
         """文字の範囲（表示座標の矩形列）に蛍光ペン / 下線 / 取り消し線を付ける。注釈の xref を返す。"""
         doc = self._require()
@@ -512,6 +610,7 @@ class PdfModel:
         self.modified = True
         return annot.xref
 
+    @_all_or_nothing
     def add_ink(self, index: int, strokes: Sequence[Sequence[tuple[float, float]]],
                 color: tuple[float, float, float] = (0.85, 0.1, 0.1), width: float = 2.0, opacity: float = 1.0) -> int:
         """手書きの線を追加する。strokes は表示座標の点列のリスト（1 画 = 1 リスト）。注釈の xref を返す。"""
@@ -526,6 +625,7 @@ class PdfModel:
         self.modified = True
         return annot.xref
 
+    @_all_or_nothing
     def add_line(self, index: int, p1: tuple[float, float], p2: tuple[float, float],
                  color: tuple[float, float, float] = (0.85, 0.1, 0.1), width: float = 2.0, opacity: float = 1.0,
                  arrow: bool = False) -> int:
@@ -539,6 +639,7 @@ class PdfModel:
         self.modified = True
         return annot.xref
 
+    @_all_or_nothing
     def add_shape(self, index: int, kind: str, rect, color: tuple[float, float, float] = (0.85, 0.1, 0.1),
                   width: float = 2.0, opacity: float = 1.0, fill: tuple[float, float, float] | None = None) -> int:
         """四角 (kind="rect") または丸 (kind="ellipse") を追加する。rect は表示座標。注釈の xref を返す。"""
@@ -583,6 +684,7 @@ class PdfModel:
         return annot
 
     # ---- 文字の書き込み（埋め込みフォントで描くテキストボックス）
+    @_all_or_nothing
     def add_text_box(self, index: int, point: tuple[float, float], text: str, font: str = fonts.BUILTIN,
                      fontsize: float = 12, color: tuple[float, float, float] = (0.85, 0.1, 0.1),
                      fill: tuple[float, float, float] | None = None, border=False,
@@ -640,10 +742,12 @@ class PdfModel:
         del page
         # 見た目（フォーム XObject）を文書に取り込む。作業用のページを末尾に足して貼り、すぐ消す
         sp = doc.new_page(-1, width=src[0].rect.width, height=src[0].rect.height)
-        xobj = sp.show_pdf_page(sp.rect, src, 0)
-        del sp
-        doc.delete_page(doc.page_count - 1)
-        src.close()
+        try:
+            xobj = sp.show_pdf_page(sp.rect, src, 0)
+        finally:
+            del sp
+            doc.delete_page(doc.page_count - 1)
+            src.close()
         page = doc[index]
         prect = (fitz.Rect(x, y, x + w, y + h) * page.derotation_matrix).normalize()
         annot = page.add_freetext_annot(prect, text, fontsize=spec["size"], fontname="helv", text_color=color)
@@ -669,7 +773,6 @@ class PdfModel:
         info = annot.info
         cur_text = info.get("content", "")
         title = info.get("title", "")
-        page.delete_annot(annot)
         del annot, page
         new_spec = dict(old)
         if spec:
@@ -681,8 +784,30 @@ class PdfModel:
             wrap_width = None                       # 文字に合わせた幅に測り直す
         else:
             wrap_width = disp.width                 # 今の幅のまま
-        return self._build_text_box(index, new_spec, cur_text if text is None else text,
-                                    top_left or disp.tl, wrap_width, title)
+        # 新しいものを作れてから、古いものを消す（作れなかったときに、書いた文字が消えてしまわないように）
+        new = self._build_text_box(index, new_spec, cur_text if text is None else text, top_left or disp.tl, wrap_width, title)
+        page = doc[index]
+        page.delete_annot(self._find_annot(page, xref))
+        return new
+
+    def _shift_text_box(self, index: int, xref: int, dx: float, dy: float) -> bool:
+        """このアプリで書いた文字を、見た目を作り直さずに表示座標で (dx, dy) 動かす（ページからはみ出さない範囲で）。
+        作り直すと、右端で折り返しが変わったり、フォントの無い PC では別のフォントになったりする。"""
+        doc = self._require()
+        page = doc[index]
+        if (_ppe(doc, xref) or {}).get("rot", page.rotation) != page.rotation:
+            return False                        # 書いたあとにページを回したものは、正立するように作り直す
+        r = (self._find_annot(page, xref).rect * page.rotation_matrix).normalize()
+        dx = max(-r.x0, min(dx, page.rect.width - r.x1)) if r.width < page.rect.width else -r.x0
+        dy = max(-r.y0, min(dy, page.rect.height - r.y1)) if r.height < page.rect.height else -r.y0
+        d = fitz.Point(dx, dy) * page.derotation_matrix - fitz.Point(0, 0) * page.derotation_matrix
+        kind, value = doc.xref_get_key(xref, "Rect")
+        try:
+            x0, y0, x1, y1 = (float(v) for v in value.strip("[]").split())
+        except ValueError:
+            return False
+        doc.xref_set_key(xref, "Rect", f"[{x0 + d.x:g} {y0 - d.y:g} {x1 + d.x:g} {y1 - d.y:g}]")     # PDF の縦軸は上向き
+        return True
 
     # ---- 差し替え枠
     def fields(self) -> list[dict]:
@@ -696,6 +821,7 @@ class PdfModel:
             out.extend({"index": index, "xref": a["xref"], "field": a["field"], "text": a["text"], "rect": a["rect"]} for a in items)
         return out
 
+    @_all_or_nothing
     def set_field_texts(self, texts: dict[str, str], undo: bool = True, mark_modified: bool = True) -> int:
         """差し替え枠の中身を入れ替える。texts はルールの番号 → 入れる文字。変えた枠の数を返す。
 
@@ -706,6 +832,8 @@ class PdfModel:
             return 0
         if undo:
             self._push_undo()
+        else:
+            outline.mend(self.doc)
         for f in todo:
             self._rebuild_text_box(f["index"], f["xref"], text=texts[f["field"]["id"]], natural=True)
         if mark_modified:
@@ -731,6 +859,7 @@ class PdfModel:
             n += 1
         return n
 
+    @_all_or_nothing
     def set_field_rule(self, index: int, xref: int, field: dict, text: str) -> int:
         """枠のルールを別のものに変える（中身も入れ替える）。新しい xref を返す。"""
         self._require()
@@ -747,6 +876,7 @@ class PdfModel:
         return m
 
     # ---- 変更
+    @_all_or_nothing
     def set_annot_text(self, index: int, xref: int, text: str) -> int:
         """付箋・文字の書き込みの内容を変更する。注釈の xref を返す（作り直した場合は新しい番号）。"""
         doc = self._require()
@@ -765,6 +895,7 @@ class PdfModel:
             annot.update()
         return xref
 
+    @_all_or_nothing
     def set_annot_style(self, index: int, xref: int, *, color: tuple[float, float, float] | None = None,
                         width: float | None = None, opacity: float | None = None, fill=_UNSET,
                         font: str | None = None, fontsize: float | None = None, border=_UNSET,
@@ -870,6 +1001,7 @@ class PdfModel:
         del annot, page
         return self._transform_annot(index, xref, new, resize=True)
 
+    @_all_or_nothing
     def _transform_annot(self, index: int, xref: int, new_disp: fitz.Rect, resize: bool = False) -> int:
         """注釈の外枠（表示座標）を new_disp に移す。種類ごとに、枠の設定・座標の作り直しを使い分ける。"""
         doc = self._require()
@@ -882,6 +1014,8 @@ class PdfModel:
         self.modified = True
         if t == fitz.PDF_ANNOT_FREE_TEXT and _ppe(doc, xref) is not None:
             del annot, page
+            if not resize and self._shift_text_box(index, xref, new_disp.x0 - old_disp.x0, new_disp.y0 - old_disp.y0):
+                return xref
             return self._rebuild_text_box(index, xref, top_left=new_disp.tl, wrap_width=new_disp.width if resize else None)
         if t in (fitz.PDF_ANNOT_INK, fitz.PDF_ANNOT_LINE):
             verts = annot.vertices or []
@@ -930,6 +1064,7 @@ class PdfModel:
             annot.update()
         return xref
 
+    @_all_or_nothing
     def remove_annot(self, index: int, xref: int) -> None:
         doc = self._require()
         page = doc[index]
@@ -943,6 +1078,7 @@ class PdfModel:
         """[[レベル, タイトル, ページ番号(1 始まり)], ...]。目次の無い PDF は空リスト。"""
         return self._require().get_toc(simple=True)
 
+    @_all_or_nothing
     def add_bookmark(self, index: int, title: str) -> None:
         """ページ index(0 始まり) へのしおりを、ページ順の位置にレベル 1 で追加する。"""
         doc = self._require()
@@ -951,6 +1087,7 @@ class PdfModel:
         outline.add(doc, index, title, before)
         self.modified = True
 
+    @_all_or_nothing
     def remove_toc_entry(self, pos: int) -> None:
         """目次の pos 番目の項目を削除（子項目はひとつ上のレベルへ繰り上げる）。"""
         doc = self._require()
@@ -961,6 +1098,7 @@ class PdfModel:
         outline.remove(doc, pos)
         self.modified = True
 
+    @_all_or_nothing
     def rename_toc_entry(self, pos: int, title: str) -> None:
         doc = self._require()
         toc = doc.get_toc(simple=True)
@@ -984,6 +1122,7 @@ class PdfModel:
         else:
             data = self._output_bytes(strip_signatures=True)
         _atomic_write(target, data)
+        self._disk = _file_stat(target)
         self.path = target
         self.modified = False
         return target
@@ -1005,17 +1144,30 @@ class PdfModel:
             copy.close()
 
     def _to_bytes(self, doc: fitz.Document, encrypt: bool = True) -> bytes:
-        """doc を書き出す。この文書にパスワードがあれば、同じパスワードで暗号化する。"""
+        """doc（保存用の複製）を書き出す。この文書にパスワードがあれば、同じパスワードで暗号化する。"""
+        pdfclean.scrub_removed_pages(doc)       # 消したページの中身を、保存したファイルに残さない
+        pdfclean.restore_user_units(doc)
         if self.password and encrypt:
-            return doc.tobytes(garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_AES_256,
+            return doc.tobytes(garbage=3, deflate=True, use_objstms=1, encryption=fitz.PDF_ENCRYPT_AES_256,
                                user_pw=self.password, owner_pw=self.password, permissions=self.permissions)
-        return doc.tobytes(garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_NONE)
+        return doc.tobytes(garbage=3, deflate=True, use_objstms=1, encryption=fitz.PDF_ENCRYPT_NONE)
 
     # ------------------------------------------------------------ 描画
-    def render(self, index: int, scale: float = 1.0, max_width: int | None = None):
-        """ページを fitz.Pixmap として描画。max_width 指定時はその幅に収める。"""
+    def render(self, index: int, scale: float = 1.0, max_width: int | None = None, for_print: bool = False):
+        """ページを fitz.Pixmap として描画。max_width 指定時はその幅に収める。
+        for_print なら、「印刷しない」とされている注釈（印刷の印が付いていないもの）を描かない。"""
         doc = self._require()
         page = doc[index]
+        if for_print:
+            hidden = [(a, a.flags) for a in page.annots() if not a.flags & fitz.PDF_ANNOT_IS_PRINT and a.type[0] not in _SKIP_TYPES]
+            if hidden:
+                try:
+                    for a, flags in hidden:
+                        a.set_flags(flags | fitz.PDF_ANNOT_IS_HIDDEN)
+                    return page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                finally:
+                    for a, flags in hidden:
+                        a.set_flags(flags)
         if max_width:
             w = page.rect.width or 1
             scale = max_width / w
@@ -1023,31 +1175,109 @@ class PdfModel:
         return page.get_pixmap(matrix=mat, alpha=False)
 
     def page_words(self, index: int) -> list[dict]:
-        """ページ上の単語一覧（読み順）。rect は表示座標。"""
-        doc = self._require()
-        page = doc[index]
+        """ページ上の文字を、選択の単位に分けた一覧（読み順）。rect は表示座標。英数字は単語ごと、日本語は 1 文字ごと
+        （日本語の文には空白が無いので、単語で分けると 1 行がまるごと 1 つになり、一部だけを選べない）。
+        glue は、前の単位とのあいだに空白が無いこと。"""
+        page = self._require()[index]
         rot = page.rotation_matrix
-        words = []
-        for x0, y0, x1, y1, text, block, line, wno in page.get_text("words"):
-            words.append({"rect": (fitz.Rect(x0, y0, x1, y1) * rot).normalize(), "text": text,
-                          "block": block, "line": line, "word": wno})
-        words.sort(key=lambda w: (w["block"], w["line"], w["word"]))
-        return words
+        out: list[dict] = []
+        flags = fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_MEDIABOX_CLIP | fitz.TEXT_CID_FOR_UNKNOWN_UNICODE
+        above = None                    # 縦書き: MuPDF は 1 文字ずつ別の行として返すので、すぐ上の字とつなぐ
+        for bno, block in enumerate(page.get_text("rawdict", flags=flags)["blocks"]):
+            for lno, line in enumerate(block.get("lines", ())):
+                chars = [c for span in line["spans"] for c in span["chars"]]
+                word, glue, line_id = None, False, (bno, lno)
+                if len(chars) == 1 and above is not None and _stacked(above[0], chars[0]["bbox"]):
+                    glue, line_id = True, above[1]
+                for c in chars:
+                    ch = c["c"]
+                    if ch.isspace():
+                        word, glue = None, False
+                        continue
+                    r = (fitz.Rect(c["bbox"]) * rot).normalize()
+                    single = _is_cjk(ch)
+                    if word is not None and not single:
+                        word["text"] += ch
+                        word["rect"] |= r
+                    else:
+                        unit = {"rect": r, "text": ch, "block": line_id[0], "line": line_id[1], "word": len(out), "glue": glue}
+                        out.append(unit)
+                        word = None if single else unit
+                    glue = True
+                above = (chars[0]["bbox"], line_id) if len(chars) == 1 and _is_cjk(chars[0]["c"]) else None
+        return out
 
     def page_info(self, index: int) -> str:
         page = self._require()[index]
-        r = page.rect
+        r = page.rect * pdfclean.user_unit(page)
         return f"{r.width / 72 * 25.4:.0f} x {r.height / 72 * 25.4:.0f} mm  回転 {page.rotation}°"
 
 
-def _open_bytes(data: bytes, path: str, password: str | None) -> fitz.Document:
-    """バイト列から PDF を開く。パスワードが必要なら（または違えば）PasswordRequired。"""
+def _is_cjk(ch: str) -> bool:
+    c = ord(ch)
+    return 0x2E80 <= c <= 0x9FFF or 0xF900 <= c <= 0xFAFF or 0xFF00 <= c <= 0xFFEF or c >= 0x20000
+
+
+def _stacked(a, b) -> bool:
+    """文字の枠 b が、a のすぐ下に続いているか（縦書きの次の字）。"""
+    h = a[3] - a[1]
+    return min(a[2], b[2]) - max(a[0], b[0]) > 0.5 * (a[2] - a[0]) and -0.5 * h < b[1] - a[3] < 0.5 * h
+
+
+def merge_rects(words: Sequence[dict]) -> list[fitz.Rect]:
+    """選択した文字の枠を、続いているものは 1 つにまとめる（1 文字ごとの蛍光ペンや強調にしない）。"""
+    out: list[fitz.Rect] = []
+    for i, w in enumerate(words):
+        r = fitz.Rect(w["rect"])
+        if i and w["glue"] and (w["block"], w["line"]) == (words[i - 1]["block"], words[i - 1]["line"]):
+            out[-1] |= r
+        else:
+            out.append(r)
+    return out
+
+
+def _file_stat(path: str) -> tuple | None:
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def _image_pdf(path: str) -> fitz.Document:
+    """画像ファイルを PDF にする。解像度の記録が無い写真（72dpi 扱い）は 1 メートルを超えるページになり、印鑑や文字が
+    豆粒になってしまうので、A3 より大きくなるものは A4 に収める。"""
+    img = fitz.open(path)
+    src = fitz.open("pdf", img.convert_to_pdf())
+    img.close()
+    try:
+        dpi = fitz.Pixmap(path).xres
+    except Exception:
+        dpi = 0
+    if dpi > 100 or all(max(p.rect.width, p.rect.height) <= 1250 for p in src):
+        return src
+    out = fitz.open()
+    for p in src:
+        w, h = p.rect.width, p.rect.height
+        k = min(1.0, 842 / max(w, h), 595 / min(w, h))
+        page = out.new_page(width=w * k, height=h * k)
+        page.show_pdf_page(page.rect, src, p.number)
+    src.close()
+    return out
+
+
+def _open_bytes(data: bytes, path: str, password: str | None) -> tuple[fitz.Document, int]:
+    """バイト列から PDF を開く。パスワードが必要なら（または違えば）PasswordRequired。
+    2 つ目の戻り値はパスワードの種類（0 = 不要、2 = 閲覧用、4 = 管理者用、6 = 両方同じ）。"""
     doc = fitz.open(stream=data, filetype="pdf")
-    if doc.needs_pass:
-        if not password or not doc.authenticate(password):
-            doc.close()
-            raise PasswordRequired(path, wrong=bool(password))
-    return doc
+    if not doc.needs_pass:
+        return doc, 0
+    for pw in dict.fromkeys((password, normalize_password(password))):      # 入れたとおりのものと、規格どおりにそろえたもの
+        level = doc.authenticate(pw) if pw else 0
+        if level:
+            return doc, level
+    doc.close()
+    raise PasswordRequired(path, wrong=bool(password))
 
 
 def _ppe(doc: fitz.Document, xref: int) -> dict | None:

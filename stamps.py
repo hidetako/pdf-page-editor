@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import base64
 import datetime as _dt
-import functools
 import json
 import math
 import os
@@ -119,60 +118,27 @@ class Stamp:
 
 
 # ---------------------------------------------------------------- 描画
-MISSING = "〓"                      # どのフォントにも無い文字の代わり（活字の「ゲタ」）
 # 縦書きのとき 90 度回す文字（長音・波線・かっこなど）
 _ROTATE_IN_VERTICAL = set("ー―－—–〜～…‥（）()［］[]【】「」『』〈〉《》＝=")
 
 
-@functools.lru_cache(maxsize=4096)
-def _font_for(ch: str) -> str | None:
-    """文字を描くフォント。None は内蔵フォント、キーは PC のフォント（𠮷 など、内蔵フォントに無い字）、"" はどれにも無い。"""
-    if ch.isspace() or fonts._font(fonts.BUILTIN).has_glyph(ord(ch)) and ord(ch) <= 0xFFFF:
-        return None
-    for key, _label, _names in fonts._CANDIDATES:
-        try:
-            if fonts.font_path(key) and fonts._font(key).has_glyph(ord(ch)):
-                return key
-        except Exception:               # 読めないフォントは飛ばす
-            continue
-    return ""
-
-
-def _clean(text: str) -> str:
-    """字形の指定（異体字セレクタ）と制御文字を除く。内蔵フォントでは、混じると別の字になる。"""
-    return "".join(c for c in text if ord(c) >= 32 and not (0xFE00 <= ord(c) <= 0xFE0F or 0xE0100 <= ord(c) <= 0xE01EF))
-
-
 def missing_chars(lines) -> str:
     """この PC のどのフォントにも無く、印影では 〓 になる文字。"""
-    return "".join(dict.fromkeys(c for ln in lines for c in _clean(ln) if _font_for(c) == ""))
+    return fonts.missing_chars("".join(lines))
 
 
-def _runs(s: str) -> list[tuple[str | None, str]]:
-    out: list[tuple[str | None, str]] = []
-    for ch in _clean(s):
-        key = _font_for(ch)
-        if key == "":
-            key, ch = None, MISSING
-        if out and out[-1][0] == key:
-            out[-1] = (key, out[-1][1] + ch)
-        else:
-            out.append((key, ch))
-    return out
-
-
-def _run_len(key: str | None, s: str, fs: float) -> float:
-    return fitz.get_text_length(s, fontname=FONT, fontsize=fs) if key is None else fonts._font(key).text_length(s, fontsize=fs)
+def _run_len(key: str, s: str, fs: float) -> float:
+    return fitz.get_text_length(s, fontname=FONT, fontsize=fs) if key == fonts.BUILTIN else fonts._font(key).text_length(s, fontsize=fs)
 
 
 def _text_len(s: str, fs: float) -> float:
-    return sum(_run_len(key, part, fs) for key, part in _runs(s))
+    return sum(_run_len(key, part, fs) for key, part in fonts.runs(s))
 
 
 def _put_text(page, point, text: str, fs: float, color, morph=None) -> None:
     x, y = point
-    for key, part in _runs(text):
-        if key is None:
+    for key, part in fonts.runs(text):
+        if key == fonts.BUILTIN:
             page.insert_text((x, y), part, fontsize=fs, fontname=FONT, color=color, morph=morph)
         else:
             name = "pc" + key.replace("-", "")
@@ -197,7 +163,7 @@ def _draw_h_center(page, text: str, cx: float, cy: float, fs: float, color):
 
 def _draw_vertical_columns(page, lines: list[str], box: fitz.Rect, color, scale: float):
     """縦書き。行は右から左へ列として並べる（角印の慣例）。"""
-    lines = [l for l in map(_clean, lines) if l] or [" "]
+    lines = [l for l in map(fonts.clean, lines) if l] or [" "]
     ncol = len(lines)
     nmax = max(len(l) for l in lines)
     fs = min(box.height / nmax, box.width / ncol) * 0.92 * scale

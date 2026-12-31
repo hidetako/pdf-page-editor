@@ -405,6 +405,178 @@ def test_log_two_processes():
     log.append("after"); assert log.read()[-1]["event"] == "after" and len(log.read()) == 182
 
 
+def all_bytes(path: str) -> bytes:
+    """PDF の中のすべてのオブジェクトと中身（圧縮を解いたもの）。"""
+    d = fitz.open(path)
+    return b"".join(d.xref_object(x).encode() + ((d.xref_stream(x) or b"") if d.xref_is_stream(x) else b"") for x in range(1, d.xref_length()))
+
+
+def form_doc() -> fitz.Document:
+    """入力欄・添付ファイル・ページ番号の表示・非表示の層・読み上げ用の構造が付いた 3 ページの PDF。"""
+    d = doc(3); d.embfile_add("att", b"ATTACHED", filename="att.txt"); d.set_page_labels([{"startpage": 0, "style": "r", "prefix": "", "firstpagenum": 1}])
+    off = d.add_ocg("hidden", on=False)
+    for i in range(3):
+        d[i].insert_text((72, 200), f"SECRET{i}", fontsize=30); d[i].insert_text((72, 300), "HIDDEN", fontsize=40, oc=off)
+        w = fitz.Widget(); w.field_name, w.field_type, w.rect, w.field_value = f"f{i}", fitz.PDF_WIDGET_TYPE_TEXT, fitz.Rect(72, 400, 200, 420), f"VALUE{i}"; d[i].add_widget(w)
+    root = d.get_new_xref(); kids = []
+    for i in range(3):
+        e = d.get_new_xref(); d.update_object(e, f"<</Type/StructElem/S/P/P {root} 0 R/Pg {d[i].xref} 0 R/K 0/Alt(ALT{i})>>"); kids.append(f"{e} 0 R")
+    d.update_object(root, f"<</Type/StructTreeRoot/K[{' '.join(kids)}]>>"); d.xref_set_key(d.pdf_catalog(), "StructTreeRoot", f"{root} 0 R")
+    return fitz.open(stream=d.tobytes(), filetype="pdf")
+
+
+def fields_of(d) -> list:
+    return [(p.number, w.field_name, w.field_value) for p in d for w in p.widgets()]
+
+
+def test_reorder_keeps_form():
+    m = load(form_doc()); m.reorder([2, 0, 1]); m.save(); d = fitz.open(m.path)
+    assert [t.split()[-1] for t in ([w[4] for w in p.get_text("words") if w[4].startswith("SECRET")][0] for p in d)] == ["SECRET2", "SECRET0", "SECRET1"]
+    assert fields_of(d) == [(0, "f2", "VALUE2"), (1, "f0", "VALUE0"), (2, "f1", "VALUE1")]
+    assert d.embfile_names() == ["att"] and d[0].get_label() == "i"
+    # 用紙の大きさを上の階層から受け継いでいるページも、動かして変わらない
+    d = doc(3); cat = d.pdf_catalog(); pages = int(d.xref_get_key(cat, "Pages")[1].split()[0]); d.xref_set_key(pages, "MediaBox", "[0 0 300 200]")
+    d.xref_set_key(d[1].xref, "MediaBox", "null"); m = load(d); sizes = [tuple(p.rect) for p in m.doc]; m.reorder([1, 2, 0]); assert [tuple(p.rect) for p in m.doc] == [sizes[1], sizes[2], sizes[0]]
+
+
+def test_removed_pages_leave_nothing():
+    """消したページ・抽出しなかったページの文字、入力した値、読み上げ用の文字が、保存したファイルに残らない。"""
+    m = load(form_doc()); m.delete([1]); m.save(); data = all_bytes(m.path)
+    for word in ("SECRET1", "VALUE1", "ALT1"):
+        assert word.encode() not in data and word.encode().hex().encode() not in data.lower(), word
+    assert fields_of(fitz.open(m.path)) == [(0, "f0", "VALUE0"), (1, "f2", "VALUE2")]
+    m = load(form_doc()); out = os.path.join(_TMP, "ex1.pdf"); m.extract([2], out); data = all_bytes(out); d = fitz.open(out)
+    for word in ("SECRET0", "SECRET1", "VALUE0", "ALT0", "ATTACHED"):
+        assert word.encode() not in data and word.encode().hex().encode() not in data.lower(), word
+    assert fields_of(d) == [(0, "f2", "VALUE2")] and d.page_count == 1 and m.page_count == 3
+    me = signing.SigningIdentity(os.path.join(_TMP, "me3")); me.ensure("Me")        # 入力欄のある PDF にも署名できる
+    m.extract([0], out, signer=lambda b: signing.sign_pdf_bytes(b, me)); assert signing.verify_pdf(out, me)[0].ok
+
+
+def test_hidden_layers_stay_hidden():
+    def ink(d, i):
+        return (np.frombuffer(d[i].get_pixmap(clip=fitz.Rect(60, 260, 300, 310)).samples, np.uint8) < 128).sum()
+    m = load(form_doc()); assert ink(m.doc, 0) == 0
+    out = os.path.join(_TMP, "ex2.pdf"); m.extract([1], out); assert ink(fitz.open(out), 0) == 0
+    src = os.path.join(_TMP, "layers.pdf"); form_doc().save(src)
+    m2 = load(doc(1)); m2.insert_file(src); assert ink(m2.doc, 1) == 0; m2.insert_file(src, 0); m2.save()
+    assert ink(fitz.open(m2.path), 0) == 0 and ink(fitz.open(m2.path), 4) == 0
+
+
+def test_shared_images_not_multiplied():
+    pm = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 300, 300)); pm = fitz.Pixmap(fitz.csRGB, 300, 300, os.urandom(270000), False)
+    d = fitz.open(); x = 0
+    for _ in range(10):
+        x = d.new_page().insert_image((0, 0, 300, 300), pixmap=pm, xref=x)
+    m = load(d); out = os.path.join(_TMP, "ex3.pdf"); m.extract(range(8), out); assert os.path.getsize(out) < 500_000
+
+
+def test_failed_edit_changes_nothing():
+    """編集の途中でエラーになっても、文書・元に戻す履歴は元のまま。"""
+    import fonts
+    m = load(doc()); x = m.add_text_box(0, (50, 50), "了解😀", fontsize=24); m.undo(); m.redo(); n = len(m._undo); m.undo(); m.redo()
+    real = fonts.render_text_pdf; fonts.render_text_pdf = lambda *a, **k: (_ for _ in ()).throw(ValueError("x"))
+    try:
+        assert raises(ValueError, lambda: m.set_annot_text(0, x, "別の文字"))
+    finally:
+        fonts.render_text_pdf = real
+    assert [a["text"] for a in m.annots_on_page(0)] == ["了解😀"] and len(m._undo) == n and m.page_count == doc().page_count
+    x = m.resize_annot(0, m.annots_on_page(0)[0]["xref"], (50, 50, 60, 60)); assert m.annot_info(0, x)["text"] == "了解😀"
+
+
+def test_move_text_keeps_shape():
+    for rot in (0, 90, 180, 270):
+        d = doc(); d[0].set_rotation(rot); m = load(d); x = m.add_text_box(0, (100, 100), "医療法人よろず会 御中 担当者様", fontsize=14); r = m.annot_info(0, x)["rect"]
+        x = m.move_annot(0, x, 2000, 30); e = m.annot_info(0, x)["rect"]
+        assert abs(e.width - r.width) < 0.1 and abs(e.height - r.height) < 0.1 and abs(e.x1 - m.doc[0].rect.width) < 0.1 and abs(e.y0 - r.y0 - 30) < 0.1, (rot, r, e)
+
+
+def test_undone_stamps_forgotten():
+    m = load(doc()); png = render_png(default_stamps()[2], dpi=100)
+    for _ in range(5):
+        m.stamp(0, png, (100, 100), 30, 30)
+    for _ in range(5):
+        m.undo()
+    s = fitz.open(); s.new_page().insert_image((0, 0, 595, 842), stream=png); path = os.path.join(_TMP, "scan.pdf"); s.save(path)
+    m.insert_file(path); assert not any(m.stamps_on_page(i) for i in range(m.page_count))
+
+
+def test_missing_glyphs():
+    """どのフォントにも無い字は、空白ではなく 〓 で描く。絵文字は今までどおり描く。見えない文字・分かれた濁点も扱える。"""
+    import fonts
+    assert fonts.missing_chars("𠮷田㍿ 様😀", fallback=True) == "𠮷㍿" and fonts.clean("か\u3099\u200bA\ufeff") == "がA"
+
+    def ink(text):
+        p = fonts.render_text_pdf(text, "builtin", 30, (0, 0, 0))[0][0].get_pixmap(); return (np.frombuffer(p.samples, np.uint8) < 128).sum()
+    assert ink("𠮷") == ink("〓") > 0 and ink("😀") > 0
+    m = load(doc()); x = m.add_text_box(0, (50, 50), "𠮷田\U000e0100"); assert m.annot_info(0, x)["text"] == "𠮷田\U000e0100", "元の文字はそのまま覚える"
+
+
+def test_passwords():
+    me = signing.SigningIdentity(os.path.join(_TMP, "me4")); me.ensure("Me")
+    for pw in ("ＡＢＣ１２３", "ﾊﾟｽ①", "あいう"):
+        for signer in (None, True):
+            m = load(doc()); m.set_password(pw); m.save(signer=(lambda b: signing.sign_pdf_bytes(b, me, password=m.password)) if signer else None)
+            k = PdfModel(); k.open(m.path, pw); assert k.page_count and not k.owner_only
+    m = load(doc()); assert raises(ValueError, lambda: m.set_password("a" * 41)) and raises(ValueError, lambda: m.set_password("鍵😀")) and m.password is None
+    path = os.path.join(_TMP, "own.pdf"); doc().save(path, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="u", owner_pw="o")
+    k = PdfModel(); k.open(path, "o"); assert k.owner_only; k.open(path, "u"); assert not k.owner_only
+
+
+def test_changed_on_disk():
+    m = load(doc()); assert not m.changed_on_disk(); m.rotate([0], 90); m.save(); assert not m.changed_on_disk()
+    doc(2).save(m.path); assert m.changed_on_disk()
+
+
+def test_one_undo_for_many_files():
+    m = load(doc(1)); src = os.path.join(_TMP, "one.pdf"); doc(1).save(src); m.rotate([0], 90); bad = os.path.join(_TMP, "bad.pdf")
+    with open(bad, "w") as f:
+        f.write("x")
+    with m.one_undo():
+        for i in range(25):
+            m.insert_file(src)
+        assert raises(Exception, lambda: m.insert_file(bad))
+    assert m.page_count == 26; m.undo(); assert m.page_count == 1 and m.doc[0].rotation == 90; m.undo(); assert m.doc[0].rotation == 0
+    m.redo(); m.redo(); assert m.page_count == 26
+
+
+def test_text_units():
+    """日本語は 1 文字ずつ選べ、つなげると元の文になる。英数字は単語ごと。合字は普通の文字に戻す。"""
+    from pdfmodel import merge_rects
+    d = fitz.open(); d.new_page().insert_text((60, 100), "甲は金1,000,000円を 支払う", fontname="japan", fontsize=14); ws = load(d).page_words(0)
+    assert [w["text"] for w in ws[:5]] == ["甲", "は", "金", "1,000,000", "円"] and [w["glue"] for w in ws].count(False) == 2
+    assert len(merge_rects(ws)) == 2
+
+
+def test_big_photo():
+    pm = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 3000, 2000)); pm.clear_with(90); path = os.path.join(_TMP, "photo.png"); pm.set_dpi(72, 72); pm.save(path)
+    m = load(doc()); m.insert_file(path, 0); r = m.doc[0].rect; assert r.width <= 842 and abs(r.width / r.height - 1.5) < 0.01
+    pm.set_dpi(300, 300); pm.save(path); m.insert_file(path, 0); assert abs(m.doc[0].rect.width - 720) < 1
+
+
+def test_broken_outline():
+    """つながりが輪になった目次があっても、ページの削除・文字の書き込みができる。大きな目次でも遅くならない。"""
+    d = doc(4); root, a, b = (d.get_new_xref() for _ in range(3))
+    d.update_object(a, f"<</Title(A)/Parent {root} 0 R/Next {b} 0 R>>"); d.update_object(b, f"<</Title(B)/Parent {root} 0 R/Prev {a} 0 R/Next {a} 0 R>>")
+    d.update_object(root, f"<</Type/Outlines/First {a} 0 R/Last {b} 0 R/Count 2>>"); d.xref_set_key(d.pdf_catalog(), "Outlines", f"{root} 0 R")
+    m = load(d); m.add_text_box(0, (50, 50), "x"); m.delete([1]); m.add_bookmark(0, "新"); assert m.page_count == 3 and m.get_toc() == [[1, "新", 1]]
+
+
+def test_user_unit():
+    """1 目盛りの大きさが違う図面でも、回転したページで押した場所に印影が出る。保存しても図面の大きさは変わらない。"""
+    d = doc(); d.xref_set_key(d[0].xref, "UserUnit", "2"); d.xref_set_key(d[0].xref, "Rotate", "90"); m = load(d); png = render_png(default_stamps()[2], dpi=100)
+    m.stamp(0, png, (200, 300), 60, 60); r = m.stamps_on_page(0)[0][1]; assert abs(r.x0 - 170) < 1 and abs(r.y0 - 270) < 1, r
+    m.save(); d = fitz.open(m.path); assert d.xref_get_key(d[0].xref, "UserUnit")[1] == "2"
+
+
+def test_print_flag():
+    m = load(doc()); m.add_shape(0, "rect", (50, 300, 150, 400), width=10); page = m.doc[0]; a = next(page.annots())
+
+    def ink(**k):
+        return (np.frombuffer(m.render(0, **k).samples, np.uint8) < 200).sum()
+    full = ink(); assert ink(for_print=True) == full; a.set_flags(0); assert ink(for_print=True) < full and ink() == full and a.flags == 0
+
+
 if __name__ == "__main__":
     for name, f in list(globals().items()):
         if name.startswith("test_"):

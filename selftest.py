@@ -99,6 +99,10 @@ def run(log_path: str | None = None) -> int:
             if getattr(sys, "frozen", False):
                 raise
             lines.append(f"{e} (ignored: not a packaged exe)")
+        # ボタンなどの日本語（「保存」「キャンセル」）のファイルが、まとめた exe に入っているか
+        from PySide6.QtCore import QLibraryInfo
+        if not os.path.exists(os.path.join(QLibraryInfo.path(QLibraryInfo.TranslationsPath), "qtbase_ja.qm")):
+            raise RuntimeError("Japanese translation of Qt is missing")
         lines.append("OK")
         code = 0
     except Exception:

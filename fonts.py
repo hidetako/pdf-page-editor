@@ -7,9 +7,12 @@
 """
 from __future__ import annotations
 
+import functools
 import html
 import json
 import os
+import re
+import unicodedata
 
 import pymupdf as fitz
 
@@ -168,7 +171,7 @@ def available_fonts(refresh: bool = False) -> list[tuple[str, str]]:
     global _available
     if _available is None or refresh:
         if refresh:
-            _paths.clear(); _data.clear(); _archives.clear(); _font_objs.clear()
+            _paths.clear(); _data.clear(); _archives.clear(); _font_objs.clear(); font_for.cache_clear()
         cache = _load_cache()
         before = json.dumps(cache, sort_keys=True)
         out = [(BUILTIN, LABELS[BUILTIN])]
@@ -193,18 +196,74 @@ def _font(key: str) -> fitz.Font:
     return _font_objs[key]
 
 
-def _css(key: str, fontsize: float, color: tuple[float, float, float]) -> tuple[str, fitz.Archive]:
+# ---------------------------------------------------------------- フォントに無い字
+MISSING = "〓"                      # どのフォントにも無い字の代わり（活字の「ゲタ」）
+_MARKED_KANA = re.compile(".[\u3099\u309a]")
+
+
+def clean(text: str) -> str:
+    """描く前の下ごしらえ。制御文字・見えない文字・字形の指定（異体字セレクタ）を除く（混じると、全体が描かれなかったり
+    別の字になったりする）。「か」と濁点が別々の文字（Mac のファイル名など）は 1 文字にまとめる。"""
+    text = _MARKED_KANA.sub(lambda m: unicodedata.normalize("NFC", m.group()), text.replace("\r\n", "\n").replace("\r", "\n"))
+    return "".join(c for c in text if c in "\n\t" or not (
+        ord(c) < 32 or 127 <= ord(c) < 160 or 0xFE00 <= ord(c) <= 0xFE0F or 0xE0100 <= ord(c) <= 0xE01EF or unicodedata.category(c) == "Cf"))
+
+
+@functools.lru_cache(maxsize=8192)
+def font_for(ch: str, key: str = BUILTIN, fallback: bool = False) -> str | None:
+    """ch を描けるフォントのキー。まず key、無ければ内蔵フォントと PC のほかのフォントから探す。どれにも無ければ None。
+    fallback は、絵文字などを MuPDF の予備のフォントで描ける場面（文字の書き込み）で True にする。"""
+    if ch.isspace():
+        return key
+    for k in dict.fromkeys([key, BUILTIN, *(c[0] for c in _CANDIDATES)]):
+        try:
+            if (k == BUILTIN or font_path(k)) and _font(k).has_glyph(ord(ch), fallback=fallback):
+                return k
+        except Exception:               # 読めないフォントは飛ばす
+            continue
+    return None
+
+
+def missing_chars(text: str, key: str = BUILTIN, fallback: bool = False) -> str:
+    """この PC のどのフォントにも無く、〓 になる字。"""
+    return "".join(dict.fromkeys(c for c in clean(text) if font_for(c, key, fallback) is None))
+
+
+def runs(text: str, key: str = BUILTIN, fallback: bool = False) -> list[tuple[str, str]]:
+    """文字列を (フォントのキー, 続き文字) に分ける。どのフォントにも無い字は 〓 にする。"""
+    out: list[tuple[str, str]] = []
+    for ch in clean(text):
+        k = font_for(ch, key, fallback)
+        if k is None:
+            k, ch = font_for(MISSING, key) or BUILTIN, MISSING
+        if out and out[-1][0] == k:
+            out[-1] = (k, out[-1][1] + ch)
+        else:
+            out.append((k, ch))
+    return out
+
+
+def _css(key: str, fontsize: float, color: tuple[float, float, float], text: str = "") -> tuple[str, fitz.Archive]:
     rgb = "#%02x%02x%02x" % tuple(max(0, min(255, round(c * 255))) for c in color[:3])
     css = ("@font-face {font-family: ppe; src: url(font.bin);} "
            f"body {{font-family: ppe; font-size: {fontsize:g}pt; color: {rgb}; margin: 0; padding: 0;}} "
            "p {margin: 0; padding: 0; white-space: pre-wrap; overflow-wrap: break-word;}")
-    return css, _archive(key)
+    others = sorted({k for k, _ in runs(text, key, True)} - {key})
+    if not others:
+        return css, _archive(key)
+    arch = fitz.Archive()
+    arch.add(_font_data(key), "font.bin")
+    for k in others:                    # 選んだフォントに無い字のための、別のフォント
+        arch.add(_font_data(k), f"{k}.bin")
+        css = f"@font-face {{font-family: {k}; src: url({k}.bin);}} " + css
+    return css, arch
 
 
-def _html(text: str) -> str:
-    # 印刷できない制御文字が 1 つでも混じると、全体が描かれなくなる（他のソフトから貼り付けたときに混じる）
-    text = "".join(c for c in text.replace("\r\n", "\n").replace("\r", "\n") if c in "\n\t" or ord(c) >= 32 and ord(c) != 127)
-    lines = [html.escape(ln) if ln else "&#160;" for ln in text.split("\n")]
+def _html(text: str, key: str) -> str:
+    def line(ln: str) -> str:
+        return "".join(html.escape(s) if k == key else f'<span style="font-family: {k}">{html.escape(s)}</span>'
+                       for k, s in runs(ln, key, True))
+    lines = [line(ln) or "&#160;" for ln in clean(text).split("\n")]
     return "<p>" + "<br/>".join(lines) + "</p>"
 
 
@@ -217,15 +276,17 @@ def measure(text: str, key: str, fontsize: float, wrap_width: float | None = Non
 
 def _measure(text: str, key: str, fontsize: float, wrap_width: float | None, max_width: float,
              pad: float = PAD) -> tuple[float, float]:
+    parts = [runs(ln, key, True) for ln in clean(text).split("\n")]
     if wrap_width is None:
-        f = _font(key)
-        natural = max((f.text_length(ln, fontsize) for ln in text.split("\n")), default=0.0)
+        natural = max((sum(_font(k).text_length(s, fontsize) for k, s in ln) for ln in parts), default=0.0)
         width = min(max_width, natural + 2 * pad + 2.0)
     else:
         width = wrap_width
-    width = max(width, fontsize + 2 * pad)
-    css, arch = _css(key, fontsize, (0, 0, 0))
-    story = fitz.Story(html=_html(text), user_css=css, archive=arch)
+    # 一番幅の広い字（絵文字は全角より広い）が入る幅は確保する。足りないと何も描けない
+    widest = max((_font(k).text_length(c, fontsize) for ln in parts for k, s in ln for c in set(s)), default=0.0)
+    width = max(width, max(fontsize, widest + 0.5) + 2 * pad)
+    css, arch = _css(key, fontsize, (0, 0, 0), text)
+    story = fitz.Story(html=_html(text, key), user_css=css, archive=arch)
     _more, filled = story.place(fitz.Rect(0, 0, width - 2 * pad, 100000))
     height = max(fitz.Rect(filled).height, fontsize * 1.2) + 2 * pad
     return width, height
@@ -269,12 +330,12 @@ def _render(text: str, key: str, fontsize: float, color, wrap_width=None, fill=N
         border_style = "solid"
     pad = box_pad(border, border_width, border_style)
     w, h = _measure(text, key, fontsize, wrap_width, max_width, pad)
-    css, arch = _css(key, fontsize, color)
+    css, arch = _css(key, fontsize, color, text)
     tmp = fitz.open()
     page = tmp.new_page(width=w, height=h)
     _draw_box(page, fill, border, border_width, border_style)
     # 測った高さちょうどの枠だと、小数の丸めで「収まらない」とされて何も描かれないことがある。下の余白の分だけ余裕を持たせる
-    spare, _scale = page.insert_htmlbox(page.rect + (pad, pad, -pad, -pad + min(pad, 2.0)), _html(text), css=css, archive=arch, scale_low=1)
+    spare, _scale = page.insert_htmlbox(page.rect + (pad, pad, -pad, -pad + min(pad, 2.0)), _html(text, key), css=css, archive=arch, scale_low=1)
     if spare < 0:
         raise ValueError("文字を枠の中に描けませんでした。")
     tmp.subset_fonts()

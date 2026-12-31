@@ -968,14 +968,16 @@ def main():
             if label in acts:
                 acts[label].trigger()
         return f
-    jp = words[4]["rect"]
+    from pdfmodel import merge_rects
+    parts9 = merge_rects(words)             # 日本語は 1 文字ずつ選べるので、続いている文字を 1 つにまとめた枠
+    jp, jp2 = parts9[4], parts9[5]
     QTest.mousePress(w9.view, Qt.LeftButton, Qt.NoModifier, to_widget9(jp, 0.1)); mouse_move(w9.view, to_widget9(jp, 0.9), Qt.LeftButton); QTest.mouseRelease(w9.view, Qt.LeftButton, Qt.NoModifier, to_widget9(jp, 0.9)); wait(100)
     assert w9.selected_text == "稟議書"
     w9._popup_menu = pick9("下線")
     QApplication.sendEvent(w9.view, _CME2(_CME2.Mouse, to_widget9(jp), w9.view.mapToGlobal(to_widget9(jp)))); wait(100)
     assert picks[-1][:4] == ["コピー", "下線", "取り消し線", "蛍光ペン"] or set(["コピー", "蛍光ペン", "下線", "取り消し線"]) <= set(picks[-1]), picks[-1]
     assert [a["kind"] for a in w9.model.annots_on_page(0)] == ["蛍光ペン", "下線"]
-    QTest.mousePress(w9.view, Qt.LeftButton, Qt.NoModifier, to_widget9(words[5]["rect"], 0.1)); mouse_move(w9.view, to_widget9(words[5]["rect"], 0.9), Qt.LeftButton); QTest.mouseRelease(w9.view, Qt.LeftButton, Qt.NoModifier, to_widget9(words[5]["rect"], 0.9)); wait(100)
+    QTest.mousePress(w9.view, Qt.LeftButton, Qt.NoModifier, to_widget9(jp2, 0.1)); mouse_move(w9.view, to_widget9(jp2, 0.9), Qt.LeftButton); QTest.mouseRelease(w9.view, Qt.LeftButton, Qt.NoModifier, to_widget9(jp2, 0.9)); wait(100)
     QTest.keyClick(w9, Qt.Key_K, Qt.ControlModifier | Qt.ShiftModifier); wait(150)
     assert [a["kind"] for a in w9.model.annots_on_page(0)] == ["蛍光ペン", "下線", "取り消し線"]
     # 蛍光ペンの上で右クリック: 色変更・削除。色を緑に
@@ -1928,6 +1930,104 @@ def main():
     got17 = []; w17._exec_fill_dialog = lambda dlg: got17.append(dlg.values()) or None; w17.fill_print()
     assert got17 == [{"unknown": "〇〇病院 総務課"}], got17
     w17.model.modified = False
+    # ---- 追加の監査（画面と操作）で見つけた点
+    import shutil
+    infos17, real_i17 = [], QMessageBox.information
+    QMessageBox.information = staticmethod(lambda *a_, **k: infos17.append(a_[2]) or QMessageBox.Ok)
+    multi17 = os.path.join(audit_dir, "multi.pdf"); d_ = pymupdf.open()
+    for i in range(6): d_.new_page().insert_text((72, 100), f"M{i + 1} 甲は金1,000円を支払う", fontname="japan", fontsize=20)
+    d_.set_toc([[1, f"章{i + 1}", i + 1] for i in range(6)]); d_.save(multi17); d_.close()
+    w17.open_file(multi17); wait(50); th17 = w17.thumbs
+    names17 = lambda: [w17.model.doc[i].get_text().split()[0] for i in range(w17.model.page_count)]
+    # サムネイルのドラッグ: どこに落としても、その場所に入る
+    class Drop17:
+        def __init__(self, p): self.p = p
+        def source(self): return th17
+        def position(self): return QPointF(self.p)
+        def setDropAction(self, a_): pass
+        def accept(self): pass
+    r17 = [th17.visualItemRect(th17.item(i)) for i in range(6)]
+    th17.clearSelection(); th17.item(0).setSelected(True); th17.dropEvent(Drop17(QPoint(r17[3].left() + 4, r17[3].center().y()))); wait(50)
+    assert names17() == ["M2", "M3", "M1", "M4", "M5", "M6"], names17()
+    th17.clearSelection(); [th17.item(i).setSelected(True) for i in (4, 5)]; th17.dropEvent(Drop17(QPoint(r17[0].left() + 4, r17[0].center().y()))); wait(50)
+    assert names17() == ["M5", "M6", "M2", "M3", "M1", "M4"] and th17.selected_indices() == [0, 1], (names17(), th17.selected_indices())
+    w17.undo(); w17.undo(); wait(80); assert names17()[0] == "M1"
+    # 何ページも選んだままスクロールしても、選択は残る
+    th17.clearSelection(); [th17.item(i).setSelected(True) for i in (1, 3)]; w17.scroll.verticalScrollBar().setValue(w17.scroll.verticalScrollBar().maximum()); wait(80)
+    assert th17.selected_indices() == [1, 3] and w17.current > 1, (th17.selected_indices(), w17.current)
+    # 書き込みを選んだあとでページを選んだら、「削除」はページに効く
+    w17.goto(0); x17 = w17.model.add_shape(0, "rect", (50, 200, 150, 300)); w17._select_annot(0, x17); w17._refresh_page(0)
+    QTest.mouseClick(th17.viewport(), Qt.LeftButton, Qt.NoModifier, th17.visualItemRect(th17.item(3)).center()); w17.a_delete.trigger()
+    assert w17.model.page_count == 5 and len(w17.model.annots_on_page(0)) == 1 and "削除しました" in w17.statusBar().currentMessage(); w17.undo()
+    # 目次にいるときの Delete はしおりの削除、Enter は移動。印鑑の一覧での Delete でページは消えない
+    w17.toc_dock.show(); w17.toc_tree.setFocus(); w17.toc_tree.setCurrentItem(w17.toc_tree.topLevelItem(4)); QTest.keyClick(w17.toc_tree, Qt.Key_Return); assert w17.current == 4
+    QTest.keyClick(w17.toc_tree, Qt.Key_Delete); assert len(w17.model.get_toc()) == 5 and w17.model.page_count == 6
+    w17.stamp_dock.show(); QTest.keyClick(w17.stamp_dock_widget.list, Qt.Key_Delete); assert w17.model.page_count == 6
+    # 日本語の文の一部だけを選べる
+    ws17 = w17._words(0); a17 = next(i for i, w_ in enumerate(ws17) if w_["text"] == "1,000"); pr17 = w17.model.doc[0].rect
+    f17 = lambda w_: QPointF((w_["rect"].x0 + w_["rect"].x1) / 2 / pr17.width, (w_["rect"].y0 + w_["rect"].y1) / 2 / pr17.height)
+    w17._on_drag_started(0, f17(ws17[a17])); w17._on_drag_moved(0, f17(ws17[a17 + 1])); w17._on_drag_finished(0, f17(ws17[a17 + 1])); assert w17.selected_text == "1,000円"
+    w17.apply_markup("highlight"); assert len(w17.model.annots_on_page(0)) == 2
+    # Ctrl+ホイール: 細かい値は 1 目盛りぶんたまってから。横向きのホイールでは変わらない
+    w17.set_zoom(1.0); [w17._wheel_zoom(15) for _i in range(7)]; w17._wheel_zoom(0); assert w17.zoom == 1.0; w17._wheel_zoom(15); assert w17.zoom > 1.0
+    # 幅に合わせる: スクロールバーの有無で幅が変わらない
+    w17.resize(1400, 900); wait(50); w17.zoom_fit(); bar17 = w17.scroll.verticalScrollBar(); assert w17.views[0].width() <= w17.scroll.width() - bar17.sizeHint().width(), (w17.views[0].width(), w17.scroll.width(), w17.width(), w17.zoom, w17.fit_width)
+    # ほかで書き換えられたファイルに上書きする前に聞く。開いているファイルへの抽出は断る
+    QFileDialog.getSaveFileName = staticmethod(lambda *a_, **k: (multi17, "")); size17 = os.path.getsize(multi17); w17.extract_selected()
+    assert "同じ名前" in says[-1] and os.path.getsize(multi17) == size17
+    assert w17.save(); shutil.copy(other_pdf, multi17); os.utime(multi17, (1, 1)); w17.rotate(90)
+    reply[0] = QMessageBox.No; assert not w17.save() and "書き換えられています" in says[-1]; reply[0] = QMessageBox.Yes; assert w17.save()
+    # 書き出しの失敗（空き容量など）は、署名の失敗と取り違えて「署名なしで保存」にしない
+    def full17(*a_, **k): raise OSError(28, "No space left on device")
+    w17.rotate(90); w17.model.save = full17; n17 = len(says); assert not w17.save() and "空き容量" in says[-1] and len(says) == n17 + 1 and w17.model.modified
+    del w17.model.save; assert w17.save()
+    # 管理者用のパスワードで開いた PDF: 閲覧用のパスワードが使えなくなることを、保存の前に 1 回だけ確かめる
+    own17 = os.path.join(audit_dir, "own.pdf"); d_ = pymupdf.open(); d_.new_page(); d_.save(own17, encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="u", owner_pw="o"); d_.close()
+    ask17 = w17._ask_password; w17._ask_password = lambda *a_, **k: "o"; w17.open_file(own17); w17.rotate(90)
+    reply[0] = QMessageBox.No; assert not w17.save() and "閲覧用のパスワード" in says[-1]; reply[0] = QMessageBox.Yes; assert w17.save()
+    n17 = len(says); w17.rotate(90); assert w17.save() and len(says) == n17
+    w17.open_file(multi17); w17._ask_password = ask17
+    # パスワードは 2 回聞いて、違えば入れ直し
+    answers17 = ["abc", "abd", "abc", "abc"]; w17._ask_hidden = lambda *a_: answers17.pop(0); w17.set_password_dialog()
+    assert w17.model.password == "abc" and not answers17; w17.model.set_password(None)
+    # Windows の終了のとき、保存していない変更があれば確かめる
+    class Session17:
+        canceled = False
+        def allowsInteraction(self): return True
+        def cancel(self): self.canceled = True
+        def release(self): pass
+    w17.model.modified = True; ses17 = Session17(); reply[0] = QMessageBox.Cancel; w17.on_session_end(ses17); assert ses17.canceled
+    ses17 = Session17(); reply[0] = QMessageBox.Discard; w17.on_session_end(ses17); assert not ses17.canceled; reply[0] = QMessageBox.Yes
+    # 印鑑が無い・PDF が無いときの押印モードは、理由を出す
+    row17 = dock17.list.currentRow(); dock17.list.setCurrentRow(-1); w17._set_stamp_mode(True)
+    assert not w17.stamp_mode and "印鑑が選ばれていません" in w17.statusBar().currentMessage(); dock17.list.setCurrentRow(max(0, row17))
+    # この PC に無い字は、書いたときに知らせる
+    w17._ask_text = lambda *a_: "𠮷田"; w17.add_text_at(0, (60, 400)); assert "𠮷" in infos17[-1]
+    # 印刷の中止
+    class Prog17:
+        def __init__(self, *a_): self.n = 0
+        def setValue(self, k): self.n = k
+        def wasCanceled(self): return self.n >= 1
+        def isVisible(self): return False
+        def __getattr__(self, _n): return lambda *a_: None
+    real_prog, appmod.QProgressDialog = appmod.QProgressDialog, Prog17
+    pr17 = QPrinter(QPrinter.HighResolution); pr17.setOutputFormat(QPrinter.PdfFormat); pr17.setOutputFileName(os.path.join(audit_dir, "stop.pdf"))
+    w17.print_pages(pr17, [0, 1, 2]); appmod.QProgressDialog = real_prog; assert w17._print_canceled
+    # 開けないものを先に落としても、次の PDF は「挿入」ではなく「開く」。壊れた画像が混じっても残りは入る
+    w17.model.close(); w17.refresh_thumbs()
+    def drop17(*ps):
+        md = QMimeData(); md.setUrls([QUrl.fromLocalFile(p_) for p_ in ps]); w17.dropEvent(QDropEvent(QPointF(5, 5), Qt.CopyAction, md, Qt.LeftButton, Qt.NoModifier)); wait(30)
+    junk17 = os.path.join(audit_dir, "j.png"); docx17 = os.path.join(audit_dir, "a.docx")
+    for p_ in (junk17, docx17):
+        with open(p_, "w") as f_: f_.write("junk")
+    drop17(docx17); assert w17.model.doc is None and "a.docx" in infos17[-1]
+    drop17(junk17); assert w17.model.doc is None and "j.png" in says[-1] and "開けません" in says[-1]
+    drop17(multi17); assert w17.model.path == multi17; drop17(junk17, other_pdf); assert w17.model.page_count > 6; w17.undo(); assert w17.model.page_count == 6
+    w17.model.modified = False
+    # エラーは、何をすればよいか分かる文で
+    assert "Acrobat" in appmod.friendly_error(PermissionError(13, "x", "a.pdf")) and "見つかりません" in appmod.friendly_error(FileNotFoundError(2, "x"))
+    assert "空き容量" in appmod.friendly_error(OSError(28, "x")) and appmod.load_japanese(app)
+    QMessageBox.information = real_i17
     # 印刷のページ範囲 1,3
     out17 = os.path.join(audit_dir, "print.pdf"); pr17 = QPrinter(QPrinter.HighResolution)
     pr17.setOutputFormat(QPrinter.PdfFormat); pr17.setOutputFileName(out17); w17.print_pages(pr17, [1])

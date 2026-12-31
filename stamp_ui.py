@@ -134,7 +134,7 @@ class StampEditDialog(QDialog):
             self.update_preview()
 
     def load_image(self):
-        path, _ = QFileDialog.getOpenFileName(self, "印影画像を選択", "", "画像 (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp)")
+        path, _ = QFileDialog.getOpenFileName(self, "印影画像を選択", "", "画像 (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff)")
         if not path:
             return
         knock = QMessageBox.question(self, "白地の透過", "白い背景を透明にしますか？（スキャン画像向け）",
@@ -400,10 +400,10 @@ class StampDock(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "エラー", str(e))
 
-    IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp")
-    IMPORT_FILTER = ("印鑑データ / 画像 (*.json *.entstmp *.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp);;"
+    IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff")
+    IMPORT_FILTER = ("印鑑データ / 画像 (*.json *.entstmp *.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff);;"
                      "本アプリの JSON (*.json);;おまかせ電子印鑑 (*.entstmp);;"
-                     "印影画像 (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp)")
+                     "印影画像 (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff)")
 
     def import_json(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "印鑑データ・印影画像をインポート", "", self.IMPORT_FILTER)

@@ -31,12 +31,12 @@ def _item(doc: fitz.Document, pos: int) -> int:
 
 
 def _children(doc: fitz.Document, xref: int) -> list[int]:
-    out: list[int] = []
+    out: dict[int, None] = {}               # 順番を保ったまま、同じ番号に戻っていないか（輪になった壊れた目次）を速く調べる
     x = _ref(doc, xref, "First")
     while x and x not in out:
-        out.append(x)
+        out[x] = None
         x = _ref(doc, x, "Next")
-    return out
+    return list(out)
 
 
 def _link(doc: fitz.Document, parent: int, items: list[int]) -> None:
@@ -68,6 +68,19 @@ def _recount(doc: fitz.Document) -> None:
         closed = x != root and kind == "int" and int(value) < 0
         doc.xref_set_key(x, "Count", str(-n if closed else n) if kids else "null")
         visible[x] = 0 if closed else n
+
+
+def mend(doc: fitz.Document) -> None:
+    """つながりが壊れている目次を、読める項目だけで作り直す（1 つも読めなければ取り除く）。
+    画面に出る項目は変わらないが、壊れたまま残っていると、ページの削除や文字の書き込みが失敗する。"""
+    if not _root(doc):
+        return
+    toc = doc.get_toc(simple=True)
+    if len(toc) == len(doc.get_outline_xrefs()):
+        return
+    doc.xref_set_key(doc.pdf_catalog(), "Outlines", "null")
+    if toc:
+        doc.set_toc(toc)
 
 
 def add(doc: fitz.Document, page_index: int, title: str, before: int | None) -> None:

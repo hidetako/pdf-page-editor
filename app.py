@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import errno
 import html
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -17,16 +19,16 @@ import webbrowser
 
 import numpy as np
 import pymupdf as fitz
-from PySide6.QtCore import QEvent, QItemSelectionModel, QObject, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QLibraryInfo, QObject, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QTranslator, QUrl, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon, QImage,
                            QKeySequence, QShortcut, QPainter, QPainterPath, QPen, QPixmap, QPolygonF)
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
-from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressDialog,
                                QPushButton, QScrollArea, QSplitter, QStatusBar, QToolTip,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from pdfmodel import IMAGE_EXTS, PasswordRequired, PdfModel
+from pdfmodel import IMAGE_EXTS, PasswordRequired, PdfModel, merge_rects
 import updater
 from write_ui import DRAW_TOOLS, WriteRibbon, tool_icon
 from stamp_ui import StampDock, png_to_qpixmap
@@ -74,13 +76,37 @@ TOOL_HINTS = {
     "ellipse": "丸: ドラッグして囲みます（Esc で選択に戻る）",
     "text": "文字: クリックした場所に文字を書き込みます。書いた文字はクリックで直せます（Esc で選択に戻る）",
 }
-INSERT_FILTER = "PDF / 画像 (*.pdf *.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp);;PDF (*.pdf);;画像 (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp)"
+INSERT_FILTER = "PDF / 画像 (*.pdf *.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff);;PDF (*.pdf);;画像 (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff)"
 
 
 def literal(text: str) -> str:
     """PDF から来た文字を、ツールチップやメッセージにそのままの文字として出すための形にする。
     そのまま渡すと、Qt が中の HTML を解釈して、画像の読み込み（知らないサーバーへの接続）などが起きることがある。"""
     return "<qt>" + html.escape(text).replace("\n", "<br>") + "</qt>"
+
+
+def friendly_error(e: Exception) -> str:
+    """エラーを、何が起きて何をすればよいかが分かる文にする。"""
+    name = os.path.basename(getattr(e, "filename2", None) or getattr(e, "filename", None) or "")
+    head = f"{name}: " if name and not name.startswith(".pdfpe_") else ""
+    if isinstance(e, PasswordRequired):
+        return str(e)
+    if isinstance(e, FileNotFoundError):
+        return head + "ファイルまたはフォルダーが見つかりません。移動・削除されたか、USB メモリーやネットワークの接続が切れています。"
+    if isinstance(e, PermissionError):
+        return head + "書き込めません（または読めません）。ほかのソフト（Acrobat など）で開いていれば閉じるか、別の場所・別の名前で保存してください。"
+    if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EFBIG, errno.EDQUOT if hasattr(errno, "EDQUOT") else errno.ENOSPC):
+        return head + "保存先の空き容量が足りません。"
+    if isinstance(e, (fitz.FileDataError, fitz.EmptyFileError, IsADirectoryError)) or re.search("Failed to open stream|unknown image file format", str(e)):
+        return "このファイルは壊れているか、PDF・画像ではないため開けません。"
+    return f"エラー: {e}" if not re.search("[ぁ-ん]", str(e)) else str(e)
+
+
+def load_japanese(app: QApplication) -> bool:
+    """「保存」「キャンセル」など、Qt が用意しているボタンや画面を日本語にする。"""
+    tr = QTranslator(app)
+    ok = tr.load("qtbase_ja", QLibraryInfo.path(QLibraryInfo.TranslationsPath))
+    return bool(ok and app.installTranslator(tr))
 
 
 def app_icon() -> QIcon:
@@ -114,6 +140,7 @@ class ThumbList(QListWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._order: list[int] | None = None
         self.setViewMode(QListWidget.IconMode)
         self.setIconSize(QSize(THUMB_W, int(THUMB_W * 1.4)))
         self.setGridSize(QSize(THUMB_W + 24, int(THUMB_W * 1.4) + 36))
@@ -129,15 +156,40 @@ class ThumbList(QListWidget):
         self.setStyleSheet("QListWidget{background:#8f8f8f;} QListWidget::item{color:#fff;} "
                            "QListWidget::item:selected{background:#2d7fd3;}")
 
-    def dropEvent(self, event: QDropEvent):
+    def dragMoveEvent(self, event):
+        # Qt の標準の判定は、この並べ方だとサムネイルの上や間を「落とせない場所」とする。どこに落としてもよいことにして、
+        # 入る場所は dropEvent で決める
+        super().dragMoveEvent(event)
         if event.source() is self:
-            super().dropEvent(event)
-            self.order_changed.emit()
+            event.accept()
         else:
             event.ignore()
 
+    def dropEvent(self, event: QDropEvent):
+        if event.source() is not self:
+            event.ignore()
+            return
+        sel = self.selected_indices()
+        at = self._drop_row(event.position().toPoint())
+        rest = [i for i in range(self.count()) if i not in sel]
+        k = sum(1 for i in rest if i < at)
+        self._order = rest[:k] + sel + rest[k:]
+        event.setDropAction(Qt.IgnoreAction)        # 項目は動かさない（並べ替えたあとに一覧を作り直す）
+        event.accept()
+        self.order_changed.emit()
+
+    def _drop_row(self, p: QPoint) -> int:
+        """落とした場所が、何番目のページの手前か（読み順で、カーソルより後ろにある最初のページ）。"""
+        for i in range(self.count()):
+            r = self.visualItemRect(self.item(i))
+            if p.y() < r.top() or (p.y() <= r.bottom() and p.x() < r.center().x()):
+                return i
+        return self.count()
+
     def current_order(self) -> list[int]:
-        return [self.item(i).data(Qt.UserRole) for i in range(self.count())]
+        """落としたあとのページの順番（今のページ番号を、新しい順に並べたもの）。"""
+        order, self._order = self._order, None
+        return order if order is not None else [self.item(i).data(Qt.UserRole) for i in range(self.count())]
 
     def selected_indices(self) -> list[int]:
         return sorted(self.row(it) for it in self.selectedItems())
@@ -514,6 +566,9 @@ class MainWindow(QMainWindow):
         self.field_mode = False                           # 差し替え枠を置いている最中か（ページ上をドラッグ / クリックで置く）
         self.display_mode = "normal"
         self.auto_toc_panel = True
+        self._annots_cache: dict[int, list[dict]] = {}      # マウスを動かしたときの当たり判定用
+        self._wheel_sum = 0
+        self._print_canceled = False
         self._words_cache: dict[int, list[dict]] = {}
         self._links_cache: dict[int, list[links.Link]] = {}
         self._link_back: list[tuple[int, float]] = []       # リンクで移動する前の場所 (ページ, ページ内の相対位置)
@@ -526,6 +581,7 @@ class MainWindow(QMainWindow):
         self.identity = signing.SigningIdentity(config_dir())
         self.audit: secure_store.AuditLog | None = None
         self._pin_ok_until = 0.0
+        self._owner_told = False                    # 管理者用パスワードで開いた PDF の保存について、もう確かめたか
         self._pin_ok_for = None                     # その PIN（別のウィンドウで変えられたら、確認済みの扱いをやめる）
         self._session_stamps: list[dict] = []       # この回（前の保存より後）に押した印影
         self._stamp_records: dict[int, dict] = {}   # この PDF を開いてから押した印影（番号 → 記録）。保存しても消さない
@@ -560,6 +616,7 @@ class MainWindow(QMainWindow):
     def _build_ui(self):
         self.thumbs = ThumbList()
         self.thumbs.currentRowChanged.connect(self._on_current_changed)
+        self.thumbs.clicked.connect(lambda _i: self._select_annot(None))    # ページを選んだあとの Delete は、書き込みではなくページに効かせる
         self.thumbs.order_changed.connect(self._on_reordered)
         self.thumbs.itemSelectionChanged.connect(self._update_actions)
         self.thumbs.setToolTip("ページ一覧。クリックで表示、Ctrl/Shift+クリックで複数選択、ドラッグで並べ替え")
@@ -625,6 +682,8 @@ class MainWindow(QMainWindow):
         self.toc_tree.itemClicked.connect(self._on_toc_clicked)
         self.toc_tree.currentItemChanged.connect(lambda *_: self._update_actions())   # キーボード選択でもボタンを有効化
         self.toc_tree.itemDoubleClicked.connect(lambda *_: self.rename_bookmark())
+        for w in (self.toc_tree, dock, *dock.findChildren(QWidget)):        # Delete キーがページの削除に化けないように
+            w.installEventFilter(self)
         tl.addWidget(self.toc_tree, 1)
         bl = QHBoxLayout()
         self.btn_bm_add = QPushButton("現在ページをしおりに追加")
@@ -700,7 +759,7 @@ class MainWindow(QMainWindow):
         # 印鑑
         self.a_stamp = act("押印モード", self._toggle_stamp_mode, "F2", ribbon.stamp_icon(),
                            "ON にしてページ上をクリックすると、右パネルで選んだ印鑑を押します。Esc で終了。押した印影は右クリックで取り消せます", checkable=True)
-        self.a_stamp_dock = act("印鑑パネルを表示", lambda on: self.stamp_dock.setVisible(on), None, "panel_right",
+        self.a_stamp_dock = act("印鑑パネルを表示", lambda on: self._show_dock(self.stamp_dock, on), None, "panel_right",
                                 "右側の電子印鑑パネルの表示/非表示", checkable=True)
         self.a_stamp_dock.setChecked(True)
         self.stamp_dock.visibilityChanged.connect(self.a_stamp_dock.setChecked)
@@ -709,7 +768,7 @@ class MainWindow(QMainWindow):
         self.a_note = act("付箋", self._toggle_note_mode, "F3", "note",
                           "ON にしてページ上をクリックすると、その位置にメモ（付箋）を貼ります。Esc で終了。付箋は右クリックで編集・削除", checkable=True)
         self.a_bookmark = act("現在ページをしおりに追加", self.add_bookmark, "Ctrl+D", "bookmark_add", "表示中のページへのしおりを目次に追加（PDF に保存される）")
-        self.a_toc_dock = act("目次・しおりパネルを表示", lambda on: self.toc_dock.setVisible(on), "F9", "panel_left_text",
+        self.a_toc_dock = act("目次・しおりパネルを表示", lambda on: self._show_dock(self.toc_dock, on), "F9", "panel_left_text",
                               "左側の目次・しおりパネルの表示/非表示", checkable=True)
         self.toc_dock.visibilityChanged.connect(self.a_toc_dock.setChecked)
         self.a_auto_toc = act("目次のある PDF を開いたら自動でパネルを開く", self._set_auto_toc, None, None,
@@ -746,6 +805,7 @@ class MainWindow(QMainWindow):
         self.mode_actions["normal"].setChecked(True)
         self.a_zoom_out = act("縮小", lambda: self.zoom_step(-1), "Ctrl+-", "zoom_out", "表示を縮小。Ctrl+マウスホイールでも可")
         self.a_zoom_in = act("拡大", lambda: self.zoom_step(1), "Ctrl+=", "zoom_in", "表示を拡大。Ctrl+マウスホイールでも可")
+        self.a_zoom_in.setShortcuts(["Ctrl+=", "Ctrl++"])
         self.a_zoom_fit = act("幅に合わせる", self.zoom_fit, "Ctrl+0", "arrow_autofit_width", "ページ幅をウィンドウに合わせて表示")
         self.a_zoom_100 = act("100%", lambda: self.set_zoom(1.0), "Ctrl+1", "page_fit", "原寸(100%)で表示")
         self.a_prev_page = act("前のページ", lambda: self.goto(self.current - 1), "PgUp", "arrow_circle_up", "前のページを表示")
@@ -904,6 +964,24 @@ class MainWindow(QMainWindow):
         else:
             self.page_label.setText("")
 
+    @staticmethod
+    def _show_dock(dock: QDockWidget, on: bool):
+        dock.setVisible(on)
+        if on:
+            dock.raise_()               # ほかのパネルとタブで重なっているときは、前に出す
+
+    def on_session_end(self, manager):
+        """Windows の終了・サインアウト。保存していない変更があれば、終了を止めて確かめる
+        （Qt 6 は、このときウィンドウを閉じる手順を通らないので、何もしないと変更が黙って失われる）。"""
+        if not self.model.modified:
+            return
+        if not manager.allowsInteraction():
+            manager.cancel()
+            return
+        if not self._confirm_discard():
+            manager.cancel()
+        manager.release()
+
     def _confirm_discard(self) -> bool:
         if not self.model.modified:
             return True
@@ -933,14 +1011,15 @@ class MainWindow(QMainWindow):
 
     def _restore_layout(self):
         s = self._settings()
-        g = s.value("geometry")
-        if g is not None:
-            self.restoreGeometry(g)
-        st = s.value("state")
-        if st is not None:
-            self.restoreState(st)
+        for key, restore in (("geometry", self.restoreGeometry), ("state", self.restoreState)):
+            try:
+                value = s.value(key)
+                if value is not None:
+                    restore(value)
+            except Exception:           # 設定が壊れていても、起動はできるようにする
+                continue
         mode = s.value("display_mode", "normal")
-        if mode in DISPLAY_MODES:
+        if isinstance(mode, str) and mode in DISPLAY_MODES:
             self.set_display_mode(mode)
         auto = s.value("auto_toc_panel", True)
         self.auto_toc_panel = auto in (True, "true", "True", 1, "1")
@@ -1030,7 +1109,6 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self.close)
 
     def _download_with_progress(self, info, opener=None) -> str | None:
-        from PySide6.QtWidgets import QProgressDialog
         dlg = QProgressDialog(f"{info.installer_name} をダウンロードしています...", "中止", 0, 100, self)
         dlg.setWindowTitle("更新をダウンロード")
         dlg.setWindowModality(Qt.WindowModal)
@@ -1065,7 +1143,7 @@ class MainWindow(QMainWindow):
                           "使用ライブラリ: PyMuPDF (AGPL-3.0), PySide6 (LGPL-3.0), pyHanko (MIT), cryptography (Apache-2.0/BSD)")
 
     def _error(self, e: Exception):
-        QMessageBox.critical(self, APP_NAME, f"エラー: {e}")
+        QMessageBox.critical(self, APP_NAME, literal(friendly_error(e)))
 
     # ------------------------------------------------------------ ファイル
     def open_dialog(self):
@@ -1080,8 +1158,21 @@ class MainWindow(QMainWindow):
         return text if ok else None
 
     def _ask_new_password(self, current: str | None) -> str | None:
-        """保存時のパスワードの入力。キャンセルなら None、空文字なら解除。"""
-        text, ok = QInputDialog.getText(self, "パスワードを設定・解除", "保存時に掛けるパスワード（空にすると解除）:", QLineEdit.Password, current or "")
+        """保存時のパスワードの入力。キャンセルなら None、空文字なら解除。
+        伏せ字なので、打ち間違えると誰にも開けないファイルになる。もう一度入れてもらって確かめる。"""
+        ask = "保存時に掛けるパスワード（空にすると解除）:"
+        while True:
+            text = self._ask_hidden("パスワードを設定・解除", ask, current or "")
+            if not text or text == current:
+                return text
+            again = self._ask_hidden("パスワードを設定・解除", "確認のため、同じパスワードをもう一度:")
+            if again is None or again == text:
+                return None if again is None else text
+            ask = "2 回の入力が違います。最初から入れ直してください。\n保存時に掛けるパスワード（空にすると解除）:"
+
+    def _ask_hidden(self, title: str, label: str, default: str = "") -> str | None:
+        """伏せ字の 1 行入力（テストではここを差し替える）。キャンセルなら None。"""
+        text, ok = QInputDialog.getText(self, title, label, QLineEdit.Password, default)
         return text if ok else None
 
     def open_file(self, path: str):
@@ -1104,6 +1195,7 @@ class MainWindow(QMainWindow):
         self.sel_annot = None               # 前の PDF で選んでいた書き込みを引き継がない（Delete で別のものが消えないように）
         self._session_stamps = []
         self._stamp_records = {}
+        self._owner_told = False
         self.rules.reload_if_changed()
         self._fill_rule_combo()
         updated = self._refresh_fields(redraw=False)       # 日付の枠を今日の日付に（開いただけでは「変更あり」にしない）
@@ -1125,7 +1217,11 @@ class MainWindow(QMainWindow):
         pw = self._ask_new_password(self.model.password)
         if pw is None:
             return
-        self.model.set_password(pw or None)
+        try:
+            self.model.set_password(pw or None)
+        except ValueError as e:
+            self._error(e)
+            return
         self._update_actions()
         if pw:
             self.statusBar().showMessage("保存するとパスワードで保護されます（開くときに入力が必要になります）", 6000)
@@ -1211,10 +1307,19 @@ class MainWindow(QMainWindow):
         except Exception as e:              # 署名の準備でつまずいても、保存そのものは必ずできるようにする
             signer, sign_error = None, e
         signed = signer is not None
+        failed: list[Exception] = []
+
+        def sign(data: bytes) -> bytes:
+            try:
+                return signer(data)
+            except Exception as e:
+                failed.append(e)
+                raise
+
         try:
-            write(signer)
+            write(sign if signer is not None else None)
         except Exception as e:
-            if signer is None:
+            if not failed:                  # 署名ではなく、書き出しの失敗（空き容量・使用中など）
                 raise
             # 署名に失敗しても保存は済ませる（作業を失わせない）。署名が無いことは知らせる
             signed = False
@@ -1256,8 +1361,25 @@ class MainWindow(QMainWindow):
                                   "署名を残すには「名前を付けて保存」で別のファイルにしてください。\n\n上書きしますか？"),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
+    def _confirm_overwrite(self, path: str) -> bool:
+        """上書きで失われるもの（ほかで加えられた変更・閲覧用のパスワード）があれば、確かめる。"""
+        if self.model.path and same_path(path, self.model.path) and self.model.changed_on_disk():
+            if QMessageBox.question(
+                    self, "保存", "このファイルは、開いたあとにほかのウィンドウ・ソフト・PC で書き換えられています。\n"
+                    "上書き保存すると、そちらの変更は失われます。両方を残すには「名前を付けて保存」で別のファイルにしてください。\n\n上書きしますか？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return False
+        if self.model.owner_only and not self._owner_told:
+            if QMessageBox.question(
+                    self, "パスワード", "この PDF は、管理者用のパスワードで開いています。\n保存したファイルは、閲覧用のパスワードでは開けなくなり、"
+                    "今回入れた管理者用のパスワードだけで開けるようになります。\n\n保存しますか？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return False
+            self._owner_told = True
+        return True
+
     def _save_to(self, path: str) -> bool:
-        if not self._confirm_lose_signature(path):
+        if not self._confirm_overwrite(path) or not self._confirm_lose_signature(path):
             return False
         try:
             signed = self._write_signed(path, lambda signer: self.model.save(path, signer=signer), stamps=len(self._live_stamps()))
@@ -1383,6 +1505,9 @@ class MainWindow(QMainWindow):
         path = self._ask_save_path("選択ページを抽出", "extract.pdf")
         if not path:
             return
+        if self.model.path and same_path(path, self.model.path):
+            self._error(ValueError("開いている PDF と同じ名前には抽出できません（ほかのページが失われます）。別の名前にしてください。"))
+            return
         try:
             self._write_signed(path, lambda signer: self.model.extract(sel, path, signer=signer),
                                {"reason": "ページの抽出", "mark_stamp": False}, detail="ページの抽出")
@@ -1423,6 +1548,9 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._error(e)
             return
+        if self._print_canceled:
+            self.statusBar().showMessage("印刷を中止しました（既に送ったページは印刷されることがあります）。", 6000)
+            return
         dest = printer.outputFileName() or printer.printerName() or "プリンター"
         self.statusBar().showMessage(f"{len(pages)} ページを印刷しました: {dest}", 5000)
 
@@ -1456,11 +1584,21 @@ class MainWindow(QMainWindow):
         model = model or self.model
         doc = model.doc
         painter = QPainter()
+        self._print_canceled = False
         if not painter.begin(printer):
             raise RuntimeError("プリンターを開けませんでした。")
+        progress = QProgressDialog("印刷しています…", "中止", 0, len(pages), self)
+        progress.setWindowTitle("印刷")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(800)            # すぐ終わる印刷では出さない
         try:
             dpi = max(72, min(printer.resolution(), PRINT_MAX_DPI))
             for k, idx in enumerate(pages):
+                progress.setValue(k)
+                if progress.wasCanceled():
+                    self._print_canceled = True
+                    printer.abort()
+                    break
                 if k > 0:
                     printer.newPage()
                 rect = doc[idx].rect
@@ -1473,7 +1611,7 @@ class MainWindow(QMainWindow):
                 pw, ph = area.width() / printer.resolution() * 72, area.height() / printer.resolution() * 72      # 印刷できる範囲 (pt)
                 if landscape != area_landscape:
                     pw, ph = ph, pw
-                img = pix_to_qimage(model.render(idx, scale=dpi / 72 * min(pw / (rect.width or 1), ph / (rect.height or 1))))
+                img = pix_to_qimage(model.render(idx, scale=dpi / 72 * min(pw / (rect.width or 1), ph / (rect.height or 1)), for_print=True))
                 painter.save()
                 painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
                 if landscape != area_landscape:
@@ -1491,6 +1629,11 @@ class MainWindow(QMainWindow):
                 painter.drawImage(QRectF(cx - w / 2, cy - h / 2, w, h), img)
                 painter.restore()
         finally:
+            shown = progress.isVisible()
+            progress.reset()
+            progress.deleteLater()
+            if shown:
+                self.activateWindow()       # 進み具合の小窓を閉じたあと、キー操作が元の画面に戻るように
             painter.end()
 
     # ------------------------------------------------------------ 編集
@@ -1500,30 +1643,38 @@ class MainWindow(QMainWindow):
             self.insert_files(paths)
 
     def insert_files(self, paths: list[str]):
-        if self.model.doc is None:
+        if not paths:
+            return
+        is_new = self.model.doc is None
+        if is_new:
             self.model.new()
         sel = self.thumbs.selected_indices()
         at = (sel[-1] + 1) if sel else self.model.page_count
         first = at
         total = 0
-        try:
+        failed: list[str] = []
+        with self.model.one_undo():             # 何十個も一度に入れても、1 回の「元に戻す」で全部戻せるように
             for p in paths:
-                password = None
+                password, n = None, 0
                 while True:
                     try:
                         n = self.model.insert_file(p, at, password)
-                        break
                     except PasswordRequired as e:
                         password = self._ask_password(p, wrong=e.wrong)
-                        if password is None:
-                            n = 0
-                            break
+                        if password is not None:
+                            continue
+                    except Exception as e:      # 1 つが壊れていても、残りは入れる
+                        failed.append(f"{os.path.basename(p)}: {friendly_error(e)}")
+                    break
                 at += n
                 total += n
-        except Exception as e:
-            self._error(e)
+        if failed:
+            self._error(ValueError("挿入できなかったファイルがあります。\n" + "\n".join(failed)))
         if total:
             self.refresh_thumbs(select=list(range(first, first + total)))
+        elif is_new:
+            self.model.close()                  # 何も入らなかった。空の文書を残すと、次の PDF が「開く」ではなく「挿入」になる
+            self.refresh_thumbs()
         else:
             self._update_actions()
 
@@ -1542,6 +1693,7 @@ class MainWindow(QMainWindow):
             return
         nxt = min(sel[0], self.model.page_count - 1)
         self.refresh_thumbs(select=[nxt])
+        self.statusBar().showMessage(f"{len(sel)} ページを削除しました。Ctrl+Z で戻せます", 5000)
 
     def rotate(self, deg: int):
         sel = self.thumbs.selected_indices()
@@ -1559,12 +1711,13 @@ class MainWindow(QMainWindow):
 
     def _on_reordered(self):
         order = self.thumbs.current_order()
+        moved = {it.data(Qt.UserRole) for it in self.thumbs.selectedItems()}
         try:
             self.model.reorder(order)
         except Exception as e:
             self._error(e)
-        sel = self.thumbs.selected_indices()
-        self.refresh_thumbs(select=sel)
+            order = list(range(self.model.page_count))
+        self.refresh_thumbs(select=[k for k, page in enumerate(order) if page in moved])     # 動かしたページを選んだままにする
 
     def undo(self):
         with self._log_stamp_changes():
@@ -1781,6 +1934,7 @@ class MainWindow(QMainWindow):
         if it is not None:
             it.setIcon(QIcon(QPixmap.fromImage(pix_to_qimage(self.model.render(index, max_width=THUMB_W)))))
         self._words_cache.pop(index, None)
+        self._annots_cache.pop(index, None)
         self.views[index].rendered_key = None
         self._render_visible()
         self._update_annot_box()
@@ -1804,7 +1958,7 @@ class MainWindow(QMainWindow):
             v.set_note_mode(on)
         if on:
             self.statusBar().showMessage("付箋モード: ページ上をクリックするとメモを貼ります（Esc で終了）")
-        else:
+        elif self.model.doc is not None:
             self.statusBar().clearMessage()
 
     def _set_stamp_mode(self, on: bool):
@@ -1813,10 +1967,13 @@ class MainWindow(QMainWindow):
             self._set_note_mode(False)
             if self.ribbon.isVisible():
                 self._toggle_write(False)
-        if on and (self.model.doc is None or self.stamp_dock_widget.current_stamp() is None):
-            if self.model.doc is None:
-                self.statusBar().showMessage("先に PDF を開いてください。", 3000)
-            on = False
+        refused = ""
+        if on and self.model.doc is None:
+            refused = "先に PDF を開いてください。"
+        elif on and self.stamp_dock_widget.current_stamp() is None:
+            refused = "押す印鑑が選ばれていません。右の印鑑パネルの一覧で選ぶか、「新規」で作ってください。"
+            self._show_dock(self.stamp_dock, True)
+        on = on and not refused
         self.stamp_mode = on
         self.a_stamp.setChecked(on)
         self.stamp_dock_widget.btn_mode.blockSignals(True); self.stamp_dock_widget.set_mode(on); self.stamp_dock_widget.btn_mode.blockSignals(False)
@@ -1826,6 +1983,8 @@ class MainWindow(QMainWindow):
             self.stamp_dock.show()
             self.stamp_dock.raise_()
             self.statusBar().showMessage("押印モード: ページ上をクリックすると押印します（Esc で終了）")
+        elif refused:
+            self.statusBar().showMessage(refused, 5000)
         else:
             self.statusBar().clearMessage()
 
@@ -1973,16 +2132,16 @@ class MainWindow(QMainWindow):
         if self.ribbon.isVisible():
             self._toggle_write(False)
 
-    def _annot_hit(self, index: int, pt: tuple[float, float]) -> dict | None:
-        """付箋以外の注釈の当たり判定。"""
-        a = self.model.annot_at(index, pt, pad=ANNOT_HIT_PAD)
+    def _annot_hit(self, index: int, pt: tuple[float, float], items: list[dict] | None = None) -> dict | None:
+        """付箋以外の注釈の当たり判定。items は、そのページの注釈の一覧が手元にあるとき。"""
+        a = self.model.annot_at(index, pt, pad=ANNOT_HIT_PAD, items=items)
         return a if a is not None and a["type"] != fitz.PDF_ANNOT_TEXT else None
 
-    def _note_hit(self, index: int, pt: tuple[float, float]) -> dict | None:
+    def _note_hit(self, index: int, pt: tuple[float, float], items: list[dict] | None = None) -> dict | None:
         """付箋アイコンの当たり判定（少し広めに取る）。"""
         p = fitz.Point(*pt)
         hits = []
-        for n in self.model.notes_on_page(index):
+        for n in self.model.notes_on_page(index) if items is None else items:
             r = fitz.Rect(n["rect"])
             r.x0 -= NOTE_HIT_PAD; r.y0 -= NOTE_HIT_PAD; r.x1 += NOTE_HIT_PAD; r.y1 += NOTE_HIT_PAD
             if r.contains(p):
@@ -1994,11 +2153,15 @@ class MainWindow(QMainWindow):
         if self.model.doc is None or not (0 <= index < self.model.page_count):
             return
         pt = self._page_point(index, frac)
-        note = self._note_hit(index, pt)
-        annot = None if note is not None else self._annot_hit(index, pt)
         v = self.views[index]
         if self._drag is not None:
             return
+        # マウスが動くたびに PDF から読み直すと、書き込みの多いページで動きが重くなる
+        if index not in self._annots_cache:
+            self._annots_cache[index] = self.model.annots_on_page(index)
+        items = self._annots_cache[index]
+        note = self._note_hit(index, pt, [a for a in items if a["type"] == fitz.PDF_ANNOT_TEXT])
+        annot = None if note is not None else self._annot_hit(index, pt, items)
         link = self._link_hit(index, pt)
         if not v.click_mode and not v.draw_mode:
             if self._on_handle(index, pt):
@@ -2404,8 +2567,7 @@ class MainWindow(QMainWindow):
             return
         self.sel_range = (lo, hi)
         pr = self.model.doc[index].rect
-        rects = [(w["rect"].x0 / pr.width, w["rect"].y0 / pr.height, w["rect"].x1 / pr.width, w["rect"].y1 / pr.height)
-                 for w in words[lo:hi + 1]]
+        rects = [(r.x0 / pr.width, r.y0 / pr.height, r.x1 / pr.width, r.y1 / pr.height) for r in merge_rects(words[lo:hi + 1])]
         self.views[index].set_selection(rects)
         self.selected_text = self._join_words(words[lo:hi + 1])
         self._set_selection_actions(bool(self.selected_text))
@@ -2417,13 +2579,12 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _join_words(words: list[dict]) -> str:
-        """単語を文章に戻す。行が変われば改行。同じ行の単語境界は元の PDF に空白があった箇所なので空白で結ぶ
-        （日本語の続き文字は MuPDF が 1 単語として返すため、ここで空白が増えることはない）。"""
+        """選んだ文字を文章に戻す。行が変われば改行。同じ行では、元の PDF に空白があった所だけ空白を入れる。"""
         out = []
         prev = None
         for w in words:
             if prev is not None:
-                out.append("\n" if (w["block"], w["line"]) != (prev["block"], prev["line"]) else " ")
+                out.append("\n" if (w["block"], w["line"]) != (prev["block"], prev["line"]) else "" if w["glue"] else " ")
             out.append(w["text"])
             prev = w
         return "".join(out)
@@ -2497,7 +2658,7 @@ class MainWindow(QMainWindow):
             return
         index = self.sel_page
         lo, hi = self.sel_range
-        rects = [w["rect"] for w in self._words(index)[lo:hi + 1]]
+        rects = merge_rects(self._words(index)[lo:hi + 1])
         label = {"highlight": "蛍光ペン", "underline": "下線", "strikeout": "取り消し線"}[kind]
         try:
             self.model.add_markup(index, kind, rects)
@@ -2507,6 +2668,12 @@ class MainWindow(QMainWindow):
         self.clear_selection()
         self._refresh_page(index)
         self.statusBar().showMessage(f"{label}を付けました（ページ {index + 1}）。右クリックで色変更・削除、Ctrl+Z で取り消し", 5000)
+
+    def _warn_missing(self, text: str):
+        """この PC のフォントに無い字があれば知らせる（〓 で描かれる）。"""
+        lost = fonts.missing_chars(text, fallback=True)
+        if lost:
+            QMessageBox.information(self, APP_NAME, f"「{lost}」は、この PC のフォントに無いため「〓」で表示・印刷されます。")
 
     def add_text_at(self, index: int, pt: tuple[float, float]):
         """リボンで選んだフォント・大きさ・色で、pt を左上として文字を書き込む。"""
@@ -2524,6 +2691,7 @@ class MainWindow(QMainWindow):
             return
         self.sel_annot = (index, xref)
         self._refresh_page(index)
+        self._warn_missing(text)
         self.statusBar().showMessage(f"文字を書き込みました（ページ {index + 1}）。クリックで直す、ドラッグで移動、Ctrl+Z で取り消し", 5000)
 
     # ------------------------------------------------------------ 差し替え枠
@@ -2659,6 +2827,11 @@ class MainWindow(QMainWindow):
         if action not in ("print", "save"):
             return
         values = dlg.values()
+        lost = fonts.missing_chars("".join(values.values()), fallback=True)
+        if lost and QMessageBox.question(
+                self, "差し替え印刷", f"「{lost}」は、この PC のフォントに無いため「〓」になります。このまま続けますか？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
         if self.rules.remember_values(values):      # 送付元・住所など、決まった文字はここで直した内容を次回も使う
             try:
                 self.rules.save()
@@ -2709,6 +2882,7 @@ class MainWindow(QMainWindow):
             return
         self.sel_annot = (index, xref) if xref is not None else None
         self._refresh_page(index)
+        self._warn_missing(text)
 
     def resize_annot_text(self, index: int, annot: dict):
         cur = annot.get("fontsize") or 12.0
@@ -2893,6 +3067,7 @@ class MainWindow(QMainWindow):
             self.current = -1
         self.thumbs.blockSignals(False)
         self._words_cache.clear()
+        self._annots_cache.clear()
         self._links_cache.clear()
         if not keep_view:
             self._link_back.clear()         # ページの並びや数が変わると、覚えた場所がずれるため
@@ -2927,7 +3102,7 @@ class MainWindow(QMainWindow):
             v.set_background(DISPLAY_MODES[self.display_mode][1])
             v.set_note_mode(self.note_mode)
             v.set_text_mode(self.write_tool == "text")
-            v.set_draw_mode(self.write_tool in DRAW_TOOLS)
+            v.set_draw_mode(self.write_tool in DRAW_TOOLS or self.field_mode)
             v.click_released.connect(self._on_click_released)
             v.clicked.connect(self._on_page_clicked)
             v.context_requested.connect(self._on_page_context)
@@ -2944,7 +3119,9 @@ class MainWindow(QMainWindow):
         if self.model.doc is None:
             return 1.0
         if self.fit_width:
-            avail = max(100, self.scroll.viewport().width() - 2 * PAGE_GAP)
+            # スクロールバーが出ていなくても、その幅を空けておく。空けないと、出る → ページが縮む → 消える → 広がる、を繰り返すことがある
+            bar = self.scroll.verticalScrollBar()
+            avail = max(100, self.scroll.viewport().width() - (0 if bar.isVisible() else bar.sizeHint().width()) - 2 * PAGE_GAP)
             return avail / (self.model.doc[index].rect.width or 1)
         return self.zoom
 
@@ -3035,8 +3212,11 @@ class MainWindow(QMainWindow):
             return
         self.current = index
         self.thumbs.blockSignals(True)
-        self.thumbs.clearSelection()
-        self.thumbs.setCurrentRow(index)
+        if len(self.thumbs.selectedItems()) > 1:        # 何ページも選んであるときは、確かめるためにスクロールしても選択を残す
+            self.thumbs.setCurrentRow(index, QItemSelectionModel.NoUpdate)
+        else:
+            self.thumbs.clearSelection()
+            self.thumbs.setCurrentRow(index)
         self.thumbs.blockSignals(False)
         self.thumbs.scrollToItem(self.thumbs.item(index))
         self._update_actions()
@@ -3054,6 +3234,8 @@ class MainWindow(QMainWindow):
         if row < 0:
             return
         self.current = row
+        if self.sel_annot is not None and self.sel_annot[0] != row:
+            self._select_annot(None)        # 別のページへ移ったら、前のページの書き込みは選んでいないことにする
         self._scroll_to_page(row)
         self._update_actions()
 
@@ -3115,7 +3297,7 @@ class MainWindow(QMainWindow):
     def eventFilter(self, obj, event):
         if obj is self.scroll.viewport():
             if event.type() == QEvent.Wheel and event.modifiers() & Qt.ControlModifier:
-                self.zoom_step(1 if event.angleDelta().y() > 0 else -1)
+                self._wheel_zoom(event.angleDelta().y())
                 return True
             if event.type() == QEvent.Resize and self.views:
                 # 分割バーのドラッグやドックの開閉で表示領域の幅が変わったら、幅合わせを計算し直す
@@ -3123,11 +3305,34 @@ class MainWindow(QMainWindow):
                     self._resize_timer.start(80)
                 else:
                     self._resize_pages_widget()
+        elif event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress) and event.modifiers() == Qt.NoModifier:
+            # 目次や印鑑パネルにいるときの Delete は、ページの削除にしない（目次ではしおりの削除、Enter はその場所へ移動）
+            in_toc = obj is self.toc_tree
+            if event.key() == Qt.Key_Delete and (in_toc or not isinstance(obj, (QLineEdit, QAbstractSpinBox))):
+                event.accept()
+                if event.type() == QEvent.KeyPress:
+                    if in_toc:
+                        self.remove_bookmark()
+                    return True
+            elif in_toc and event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                if self.toc_tree.currentItem() is not None:
+                    self._on_toc_clicked(self.toc_tree.currentItem(), 0)
+                return True
         return super().eventFilter(obj, event)
+
+    def _wheel_zoom(self, delta: int):
+        """Ctrl+ホイール。タッチパッドは細かい値を続けて送ってくるので、ホイール 1 目盛り（120）ぶんたまるごとに 1 段階変える。"""
+        if delta * self._wheel_sum < 0:
+            self._wheel_sum = 0
+        self._wheel_sum += delta
+        while abs(self._wheel_sum) >= 120:
+            step = 1 if self._wheel_sum > 0 else -1
+            self._wheel_sum -= 120 * step
+            self.zoom_step(step)
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.ControlModifier:
-            self.zoom_step(1 if event.angleDelta().y() > 0 else -1)
+            self._wheel_zoom(event.angleDelta().y())
             event.accept()
         else:
             super().wheelEvent(event)
@@ -3143,10 +3348,14 @@ class MainWindow(QMainWindow):
         imgs = [p for p in paths if os.path.splitext(p)[1].lower() in IMAGE_EXTS]
         if not paths:
             return
-        if self.model.doc is None and pdfs:
+        skipped = [p for p in paths if p not in pdfs and p not in imgs]
+        if skipped:
+            names = "、".join(os.path.basename(p) for p in skipped[:5]) + (" など" if len(skipped) > 5 else "")
+            QMessageBox.information(self, APP_NAME, literal(f"PDF と画像（PNG・JPEG・BMP・GIF・TIFF）以外は開けません:\n{names}"))
+        if not self.model.page_count and pdfs:
             self.open_file(pdfs[0])
             rest = pdfs[1:] + imgs
-            if rest:
+            if rest and self.model.page_count:
                 self.thumbs.clearSelection()  # 開いた直後は 1 ページ目が選択されているので、残りは末尾に連結する
                 self.insert_files(rest)
         else:
@@ -3183,11 +3392,13 @@ def main():
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(__version__)
     app.setWindowIcon(app_icon())
+    load_japanese(app)
     w = MainWindow()
+    app.commitDataRequest.connect(w.on_session_end)
     install_error_dialog(w)
     w.show()
-    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
-        w.open_file(sys.argv[1])
+    if len(sys.argv) > 1:
+        w.open_file(sys.argv[1])        # ファイルが無くなっていれば、その旨が出る
     _write_started_marker()
     sys.exit(app.exec())
 
