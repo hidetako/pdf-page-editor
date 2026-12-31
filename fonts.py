@@ -197,11 +197,13 @@ def _css(key: str, fontsize: float, color: tuple[float, float, float]) -> tuple[
     rgb = "#%02x%02x%02x" % tuple(max(0, min(255, round(c * 255))) for c in color[:3])
     css = ("@font-face {font-family: ppe; src: url(font.bin);} "
            f"body {{font-family: ppe; font-size: {fontsize:g}pt; color: {rgb}; margin: 0; padding: 0;}} "
-           "p {margin: 0; padding: 0; white-space: pre-wrap;}")
+           "p {margin: 0; padding: 0; white-space: pre-wrap; overflow-wrap: break-word;}")
     return css, _archive(key)
 
 
 def _html(text: str) -> str:
+    # 印刷できない制御文字が 1 つでも混じると、全体が描かれなくなる（他のソフトから貼り付けたときに混じる）
+    text = "".join(c for c in text.replace("\r\n", "\n").replace("\r", "\n") if c in "\n\t" or ord(c) >= 32 and ord(c) != 127)
     lines = [html.escape(ln) if ln else "&#160;" for ln in text.split("\n")]
     return "<p>" + "<br/>".join(lines) + "</p>"
 
@@ -271,7 +273,10 @@ def _render(text: str, key: str, fontsize: float, color, wrap_width=None, fill=N
     tmp = fitz.open()
     page = tmp.new_page(width=w, height=h)
     _draw_box(page, fill, border, border_width, border_style)
-    page.insert_htmlbox(page.rect + (pad, pad, -pad, -pad), _html(text), css=css, archive=arch, scale_low=1)
+    # 測った高さちょうどの枠だと、小数の丸めで「収まらない」とされて何も描かれないことがある。下の余白の分だけ余裕を持たせる
+    spare, _scale = page.insert_htmlbox(page.rect + (pad, pad, -pad, -pad + min(pad, 2.0)), _html(text), css=css, archive=arch, scale_low=1)
+    if spare < 0:
+        raise ValueError("文字を枠の中に描けませんでした。")
     tmp.subset_fonts()
     if rotation % 360:
         rot = rotation % 360

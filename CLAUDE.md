@@ -1,6 +1,6 @@
 # PDF Page Editor — 開発ルール（Claude 向け）
 
-- 作業ブランチの PR は、単体テスト（`tests/test_model.py`, `tests/test_stamps.py`, `tests/test_notes_toc.py`, `tests/test_updater.py`, `tests/test_write.py`, `tests/test_fields.py`, `tests/test_security.py`, `tests/test_links.py`）と GUI E2E（`tests/test_e2e_gui.py`）が通過したら、ユーザーの確認を待たずに `main` へマージしてよい（2026-10-30 ユーザー指示）。
+- 作業ブランチの PR は、単体テスト（`tests/test_model.py`, `tests/test_stamps.py`, `tests/test_notes_toc.py`, `tests/test_updater.py`, `tests/test_write.py`, `tests/test_fields.py`, `tests/test_security.py`, `tests/test_links.py`, `tests/test_audit.py`）と GUI E2E（`tests/test_e2e_gui.py`）が通過したら、ユーザーの確認を待たずに `main` へマージしてよい（2026-10-30 ユーザー指示）。
 - ただし、マージの前に Codex の自動レビューの完了を待つ（2026-11-15 ユーザー指示）。このリポジトリは、PR を下書きから「レビュー可能」にすると Codex（`chatgpt-codex-connector`）がレビューを始め、4〜5 分で PR のコメント「Codex Review Summary」が Completed になる。完了したら指摘（レビューのスレッド）を読み、実害のあるものは再現して**同じ PR の中で**直してからマージする（公開後に指摘が届いて、修正だけの版を出し直すのを避けるため）。直さないものは理由をスレッドに 1 回返信する。15 分ほど待っても完了しない・レビューが始まらないときは、その旨をユーザーに伝えたうえで従来どおりマージしてよい。
 - リリースは `app.py` の `__version__` を上げて `main` にマージするだけ。`.github/workflows/release.yml` が Linux で E2E を含む全テストを実行し（必須）、Windows で単体テストとビルドを行い、タグ `vX.Y.Z` を自動で打って Releases に公開する（手動のタグ push は不要）。Windows 上の E2E は参考扱い（オフスクリーンにフォントが無く寸法も異なるため）。
 - 開発は Windows の `C:\dev\pdf-page-editor` で確認される。OneDrive 配下のフォルダは使わない。
@@ -14,3 +14,4 @@
 - 書いたもの（文字・図形など）は、押してそのままドラッグすれば動かせること。編集画面は「押した瞬間」ではなく「動かさずに離したとき（クリック）」に開く。文字の道具でも、選択の道具で素早く 2 回押したときも同じ（2026-11-14 ユーザー指示）。
 - 印鑑のセキュリティ（2026-12-30 ユーザー指示。段階 1 と 2 を実装）: 印影ファイルは `secure_store` で保護して `stamps.sec` に保存する（Windows は DPAPI、他 OS は設定フォルダの鍵ファイル。平文の `stamps.json` は見つけたら移行して消す）。印鑑ごとに「押す前に PIN を求める」を設定でき、PIN はライブラリに 1 つ（PBKDF2 のハッシュ）。押印・取り消し・保存・PIN の失敗などは `stamp_log.jsonl` に追記し、各行が直前の行のハッシュを持つ。保存時は既定で `signing`（pyHanko）が自己署名証明書で PDF に署名する（この回に押した印影が残っていればその位置に見える署名、無ければ不可視。古い署名は保存のたびに取り除いて付け直す。パスワード付きは pyHanko 側で暗号化する）。開いたときと保存後に署名を検証してステータスバーに出す。段階 3（認証局の証明書・タイムスタンプ）は未実装。
 - PDF の中のリンク（2026-12-31 ユーザー指示。`links.py`）: 文書内のリンクはクリックでその場所へ移動し、Alt+← で戻る。Web・メール・別の PDF は、行き先を見せて確かめてから開く。PDF は外から届くものなので、http / https / mailto と PDF ファイル以外（プログラムの起動・JavaScript など）は開かない。PDF から来た文字を画面に出すときは `literal()` か `Qt.PlainText` を通す（Qt に HTML として解釈させない）。押印・付箋・書き込み・差し替え枠の最中と、付箋や動かせる書き込みの上では、リンクより元の操作を優先する。
+- 監査で直した点の決まり（2026-12-31 ユーザー指示の「アプリ全体の監査」。再発防止は `tests/test_audit.py`）: 目次は `outline.py` で 1 項目ずつ書き換える（`set_toc` で作り直すと、既存の行き先・色・Web へのリンクが消える）。PDF の `/PPE` や印鑑データは外から届くものとして値を確かめてから使う。ほかの人の有効な署名がある PDF への上書きは確かめる。印刷の座標は、印刷できる範囲の左上が原点。

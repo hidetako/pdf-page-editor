@@ -15,8 +15,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write   # 署名用の Azure ログイン (OIDC)
+  contents: read    # 書き込み（公開）と署名の権限は、必要な build だけに渡す
 
 jobs:
   # GUI E2E は Linux のオフスクリーンで検証する（開発環境と同じ条件で安定）。これが通らなければリリースしない。
@@ -52,6 +51,7 @@ jobs:
           python tests/test_fields.py
           python tests/test_security.py
           python tests/test_links.py
+          python tests/test_audit.py
           python tests/test_e2e_gui.py
 
   build:
@@ -60,6 +60,9 @@ jobs:
     # 署名できるのは signing 環境だけ。Pull Request のビルドは signing 環境に入らず、署名もしない
     # （レビュー前のコードが、発行元の名前で署名されることがないように）
     environment: ${{ github.event_name != 'pull_request' && 'signing' || '' }}
+    permissions:
+      contents: write   # タグと Releases
+      id-token: write   # 署名用の Azure ログイン (OIDC)
     env:
       DO_SIGN: ${{ github.event_name != 'pull_request' }}
     steps:
@@ -91,6 +94,7 @@ jobs:
           python tests/test_fields.py
           python tests/test_security.py
           python tests/test_links.py
+          python tests/test_audit.py
 
       - name: Run GUI E2E on Windows (参考。Windows のオフスクリーンはフォント無し・寸法差があり、必須にしない)
         continue-on-error: true

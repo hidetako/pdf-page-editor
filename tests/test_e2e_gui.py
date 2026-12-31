@@ -1508,7 +1508,8 @@ def main():
     assert seen13[-1] == {"date": today_text, "to": "", tanto.id: "外科 佐藤"}, seen13
     assert history13[-1] == ["外科 佐藤", "外科 山田"], ("決まった文字は、これまでの内容を履歴から選べる", history13)
     fm = PdfModel(); fm.open(filled_path)
-    assert {f["field"]["name"]: f["text"] for f in fm.fields()} == {"日付": today_text, "宛先": "〇〇クリニック 御中\n山田 先生", "担当者": "外科 鈴木"}
+    assert {a_["text"] for a_ in fm.annots_on_page(0)} >= {today_text, "〇〇クリニック 御中\n山田 先生", "外科 鈴木"}
+    assert not fm.fields(), "控えの中身は、後日開いても変わらない（差し替え枠のままにしない）"
     assert fm.page_count == 2
     fm.close()
     assert "保存しました" in w13.statusBar().currentMessage() and w13.model.path == tpl
@@ -1855,6 +1856,82 @@ def main():
     assert os.path.samefile(w16.model.path, other_pdf) and w16.current == 1 and other_pdf in confirms[-1].replace("\n", "")
     assert not w16.a_link_back.isEnabled()
     assert w16.close()
+
+    step("監査で見つけた点: 画像から始める・日またぎの日付印・署名の上書き確認・壊れた証明書・飛び飛びの印刷・保存先の上書き確認・確認中に閉じる")
+    import time as _time
+    import pymupdf
+    import signing
+    from PySide6.QtCore import QDate
+    from PySide6.QtGui import QPageRanges
+    from PySide6.QtPrintSupport import QPrinter
+    audit_dir = os.path.join(_TMP, "audit"); os.makedirs(audit_dir)
+    real_q, real_w, real_c, real_save = QMessageBox.question, QMessageBox.warning, QMessageBox.critical, QFileDialog.getSaveFileName
+    says, reply = [], [QMessageBox.No]
+    QMessageBox.question = staticmethod(lambda *a_, **k: says.append(a_[2]) or reply[0])
+    QMessageBox.warning = staticmethod(lambda *a_, **k: says.append(a_[2]) or QMessageBox.Ok)
+    QMessageBox.critical = staticmethod(lambda *a_, **k: says.append(a_[2]) or QMessageBox.Ok)
+    w17 = MainWindow(); w17.show(); wait(50)
+    w17._settings().setValue("security/sign_on_save", True)
+    w17.insert_files([img]); assert w17.model.page_count == 1 and not says, says       # 何も開いていない状態で画像を入れる
+    w17.model.modified = False
+    # 日またぎ: 自分で選んだ日付は変えず、「今日」のままだったものだけ今日に進める
+    dock17 = w17.stamp_dock_widget; today17 = QDate.currentDate()
+    dock17._auto_date = today17.addDays(-1); dock17.date.setDate(today17.addDays(-1)); dock17._auto_date = today17.addDays(-1)
+    dock17.sync_date(); assert dock17.date.date() == today17
+    dock17.date.setDate(today17.addDays(-5)); dock17._auto_date = today17.addDays(-1); dock17.settings()
+    assert dock17.date.date() == today17.addDays(-5)
+    dock17.date.setDate(today17)
+    # ほかの人の署名がある PDF への上書きは確かめる。このアプリが付けた署名（別の PC）なら聞かない
+    other17 = signing.SigningIdentity(os.path.join(audit_dir, "other")); other17.ensure("<b>取引先</b>")
+    signed17 = os.path.join(audit_dir, "signed.pdf"); make_pdf(signed17, 5, "S")
+    prefix17 = signing.FIELD_PREFIX
+    signing.FIELD_PREFIX = "Contract"
+    with open(signed17, "rb") as f_: data17 = signing.sign_pdf_bytes(f_.read(), other17)
+    signing.FIELD_PREFIX = prefix17
+    with open(signed17, "wb") as f_: f_.write(data17)
+    w17.open_file(signed17); w17.rotate(90)
+    assert w17.save() is False and "&lt;b&gt;取引先" in says[-1] and w17.model.modified, says
+    with open(signed17, "rb") as f_: assert f_.read() == data17, "やめたら元のファイルは変わらない"
+    reply[0] = QMessageBox.Yes; assert w17.save() and w17.sig_status[0].trusted
+    n17 = len(says); w17.rotate(90); assert w17.save() and len(says) == n17
+    # 証明書が壊れていても保存でき、作り直して署名する
+    with open(w17.identity.cert_path, "w") as f_: f_.write("broken")
+    w17.rotate(90); assert w17.save() and w17.sig_status[0].ok and len(says) == n17
+    # 押した・取り消した・並べ替えたあとの、残っている押印の数え方
+    dock17.list.setCurrentRow(0); w17._set_stamp_mode(True); w17._on_page_clicked(0, QPointF(0.5, 0.5)); w17._on_page_clicked(0, QPointF(0.3, 0.3))
+    w17.undo(); w17._on_page_clicked(0, QPointF(0.3, 0.3)); assert len(w17._live_stamps()) == 2, "取り消して押し直しても 2 回とは数えない"
+    w17._set_stamp_mode(False); w17.undo(); w17.model.reorder([1, 2, 3, 4, 0]); w17.refresh_thumbs(select=[0])
+    assert [i_ for _r, i_, _b in w17._live_stamps()] == [4]
+    assert w17.save() and w17.audit.read()[-1]["stamps"] == 1 and "押印" in w17.sig_status[0].reason
+    # 印刷のページ範囲 1,3
+    out17 = os.path.join(audit_dir, "print.pdf"); pr17 = QPrinter(QPrinter.HighResolution)
+    pr17.setOutputFormat(QPrinter.PdfFormat); pr17.setOutputFileName(out17); w17.print_pages(pr17, [1])
+    d_ = pymupdf.open(out17); box17 = d_[0].get_image_info()[0]["bbox"]; paper17 = d_[0].rect; d_.close()
+    assert abs(box17[0] - (paper17.width - box17[2])) < 2 and abs(box17[1] - (paper17.height - box17[3])) < 2, ("用紙の中央に収まる", box17, paper17)
+    pr17 = QPrinter(); pr17.setPrintRange(QPrinter.PageRange); pr17.setPageRanges(QPageRanges.fromString("1,3"))
+    assert w17._print_page_list(pr17) == [0, 2]
+    # .pdf を補った名前のファイルが既にあれば、上書きする前に聞く
+    QFileDialog.getSaveFileName = staticmethod(lambda *a_, **k: (other_pdf[:-4], ""))
+    reply[0] = QMessageBox.No; assert w17.save_as() is False and "既にあります" in says[-1]
+    # 大きな図面を拡大しても、描く画像の大きさには上限がある（見た目の大きさは変わらない）
+    big17 = os.path.join(audit_dir, "big.pdf"); d_ = pymupdf.open(); d_.new_page(width=2384, height=3370); d_.save(big17); d_.close()
+    w17.open_file(big17); w17.set_zoom(3.0); wait(50); pm17 = w17.views[0].pixmap()
+    assert pm17.width() * pm17.height() <= appmod.MAX_VIEW_PIXELS * 1.01
+    assert abs(w17.views[0].pix_geometry()[2] - w17.views[0].width()) <= 2
+    # 差し替え枠の名前（外から来た PDF のもの）を HTML として扱わない
+    from PySide6.QtWidgets import QLabel
+    import fields as fields17
+    dlg17 = appmod.FillDialog([(fields17.rule_from_spec({"id": "z", "name": "<img src=q>", "kind": "ask"}), "")])
+    assert not any("<img" in l_.text() for l_ in dlg17.findChildren(QLabel))
+    # 受け止められなかったエラーは画面に出す（同じものを続けては出さない）
+    hook17 = sys.excepthook; appmod.install_error_dialog(w17); n17 = len(says)
+    for _i in range(3): sys.excepthook(ValueError, ValueError("<b>壊れた PDF</b>"), None)
+    sys.excepthook = hook17; assert len(says) == n17 + 1 and "&lt;b&gt;壊れた PDF" in says[-1]
+    # 更新の確認の途中で閉じても、待たされず、異常終了しない
+    w17.check_for_update(fetch=lambda u_: _time.sleep(1.5) or b"{}"); t17 = _time.time()
+    assert w17._update_thread.isRunning() and w17.close() and _time.time() - t17 < 1.0
+    w17.deleteLater(); wait(1800)
+    QMessageBox.question, QMessageBox.warning, QMessageBox.critical, QFileDialog.getSaveFileName = real_q, real_w, real_c, real_save
 
     step("変更なしで開き直し: 確認ダイアログは出ない")
     asked = []

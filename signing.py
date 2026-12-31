@@ -113,7 +113,10 @@ class SigningIdentity:
             return {}
         from cryptography import x509
         from cryptography.x509.oid import NameOID
-        cert = x509.load_pem_x509_certificate(self.cert_pem())
+        try:
+            cert = x509.load_pem_x509_certificate(self.cert_pem())
+        except (OSError, ValueError):       # 証明書のファイルが壊れている（無いものとして扱い、作り直せるようにする）
+            return {}
 
         def attr(oid):
             vals = cert.subject.get_attributes_for_oid(oid)
@@ -140,13 +143,17 @@ class SigningIdentity:
 
 # ---------------------------------------------------------------- 署名
 def strip_signatures(doc: fitz.Document) -> int:
-    """署名フィールド（ウィジェット）を取り除く。書き直した PDF では古い署名は必ず壊れるので、付け直す前に消す。"""
+    """署名フィールド（ウィジェット）を取り除く。書き直した PDF では古い署名は必ず壊れるので、付け直す前に消す。
+    作成者の署名（変更を禁止する印。カタログの /Perms）も外す。残っていると、新しい署名を付けられない。"""
     n = 0
     for page in doc:
         for w in list(page.widgets()):
             if w.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE:
                 page.delete_widget(w)
                 n += 1
+    catalog = doc.pdf_catalog()
+    if doc.xref_get_key(catalog, "Perms")[0] != "null":
+        doc.xref_set_key(catalog, "Perms", "null")
     return n
 
 

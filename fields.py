@@ -144,12 +144,28 @@ class RuleBook:
     def __init__(self, path: str | None = None):
         self.path = path
         self.rules: list[Rule] = default_rules()
+        self._stat: tuple | None = None
         if path:
             self.load()
+
+    def _file_stat(self) -> tuple | None:
+        try:
+            st = os.stat(self.path)
+            return st.st_mtime_ns, st.st_size, st.st_ino
+        except OSError:
+            return None
+
+    def reload_if_changed(self) -> bool:
+        """別のウィンドウでルールが保存されていたら読み直す（古い一覧のまま保存すると、向こうで足したルールが消える）。"""
+        if not self.path or self._file_stat() in (None, self._stat):
+            return False
+        self.load()
+        return True
 
     def load(self) -> None:
         """設定ファイルを読む。無い・壊れている・中身の形が違うときは、最初のルールのままにする
         （起動のたびに読むので、ここで例外を外へ出すとアプリが起動できなくなる）。"""
+        self._stat = self._file_stat()
         try:
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
@@ -171,6 +187,7 @@ class RuleBook:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"version": 1, "rules": [asdict(r) for r in self.rules]}, f, ensure_ascii=False, indent=1)
         os.replace(tmp, self.path)
+        self._stat = self._file_stat()
 
     def get(self, rule_id: str) -> Rule | None:
         return next((r for r in self.rules if r.id == rule_id), None)

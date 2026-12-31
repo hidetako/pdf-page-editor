@@ -280,11 +280,19 @@ class AuditLogDialog(QDialog):
         path, _ = QFileDialog.getSaveFileName(self, "記録を CSV に書き出す", "stamp_log.csv", "CSV (*.csv)")
         if not path:
             return
-        with open(path, "w", encoding="utf-8-sig", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(self.COLS)
-            for rec in self.audit.read():
-                w.writerow(self.row_values(rec))
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(self.COLS)
+                for rec in self.audit.read():
+                    w.writerow([csv_cell(v) for v in self.row_values(rec)])
+        except OSError as e:
+            QMessageBox.warning(self, "CSV に書き出す", f"書き出せませんでした（Excel で開いているときは閉じてください）。\n{e}")
+
+
+def csv_cell(text: str) -> str:
+    """Excel が数式として実行しないようにする（ファイル名は外から届いた PDF のもので、= などで始まることがある）。"""
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
 def signature_report(statuses: list, file_name: str) -> str:

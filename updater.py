@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -24,7 +25,7 @@ GITHUB_REPO = "hidetako/pdf-page-editor"
 API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 DOWNLOAD_PREFIX = f"https://github.com/{GITHUB_REPO}/releases/download/"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
-INSTALLER_RE = re.compile(r"^PdfPageEditor-Setup-.*\.exe$", re.I)
+INSTALLER_RE = re.compile(r"^PdfPageEditor-Setup-[\w.\-]+\.exe$", re.I)
 USER_AGENT = "PdfPageEditor-updater"
 TIMEOUT = 8
 
@@ -38,6 +39,7 @@ class UpdateInfo:
     installer_url: str      # インストーラー exe（無ければ ""）
     installer_name: str
     installer_size: int
+    installer_sha256: str = ""      # GitHub が公開しているハッシュ（分からなければ ""）
 
 
 def parse_version(text: str) -> tuple[int, ...]:
@@ -120,7 +122,14 @@ def check_for_update(current_version: str, fetch: Callable[[str], bytes] | None 
         installer_url=url,
         installer_name=str(asset.get("name", "")) if asset else "",
         installer_size=int(asset.get("size") or 0) if asset else 0,
+        installer_sha256=_sha256_of(asset),
     )
+
+
+def _sha256_of(asset: dict | None) -> str:
+    """Releases API の digest（"sha256:…"）からハッシュを取り出す。無ければ ""。"""
+    m = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", str((asset or {}).get("digest") or ""))
+    return m.group(1).lower() if m else ""
 
 
 def download_installer(info: UpdateInfo, progress: Callable[[int, int], bool] | None = None,
@@ -137,6 +146,7 @@ def download_installer(info: UpdateInfo, progress: Callable[[int, int], bool] | 
     resp = opener(info.installer_url) if opener else _http_open(info.installer_url)
     total = info.installer_size or int(getattr(resp, "headers", {}).get("Content-Length", 0) or 0)
     received = 0
+    digest = hashlib.sha256()
     try:
         with open(tmp, "wb") as f:
             while True:
@@ -144,6 +154,7 @@ def download_installer(info: UpdateInfo, progress: Callable[[int, int], bool] | 
                 if not chunk:
                     break
                 f.write(chunk)
+                digest.update(chunk)
                 received += len(chunk)
                 if progress is not None and progress(received, total) is False:
                     raise InterruptedError("ダウンロードを中止しました。")
@@ -161,6 +172,9 @@ def download_installer(info: UpdateInfo, progress: Callable[[int, int], bool] | 
     if expected and received != expected:
         os.remove(tmp)
         raise OSError(f"ダウンロードしたサイズが一致しません（{received} / {expected}）。")
+    if info.installer_sha256 and digest.hexdigest() != info.installer_sha256:
+        os.remove(tmp)
+        raise OSError("ダウンロードしたファイルの内容が、公開されているものと一致しません。")
     os.replace(tmp, dest)
     return dest
 

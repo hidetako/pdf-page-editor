@@ -10,12 +10,13 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import webbrowser
 
 import numpy as np
 import pymupdf as fitz
-from PySide6.QtCore import QEvent, QItemSelectionModel, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QObject, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon, QImage,
                            QKeySequence, QShortcut, QPainter, QPainterPath, QPen, QPixmap, QPolygonF)
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
@@ -48,6 +49,7 @@ def resource_path(rel: str) -> str:
     return os.path.join(base, rel)
 THUMB_W = 140
 PAGE_GAP = 12           # 連続表示でのページ間の余白 (px)
+MAX_VIEW_PIXELS = 40_000_000    # 画面用に描く 1 ページの画素数の上限（大きな図面を拡大したときにメモリを使い切らないように）
 PRINT_MAX_DPI = 300     # 印刷時の描画解像度の上限（これ以上はプリンター側で拡大。メモリと速度のため）
 ZOOM_STEPS = [0.5, 0.67, 0.8, 1.0, 1.25, 1.5, 2.0, 3.0]
 PDF_FILTER = "PDF ファイル (*.pdf)"
@@ -155,6 +157,7 @@ class PageView(QLabel):
     def __init__(self, index: int):
         super().__init__()
         self.index = index
+        self.pix_ratio: float | None = None  # 画素数の上限のため粗く描いたときの、画像の画素 ÷ 表示の大きさ（QLabel は 1 未満の比率を返さない）
         self.rendered_key = None            # 描画済みのスケール（None なら未描画のプレースホルダ）
         self.setMouseTracking(True)
         self.setAlignment(Qt.AlignCenter)
@@ -246,8 +249,9 @@ class PageView(QLabel):
         pm = self.pixmap()
         if pm is None or pm.isNull():
             return 0.0, 0.0, float(self.width()), float(self.height())
-        pw = pm.width() / pm.devicePixelRatio()
-        ph = pm.height() / pm.devicePixelRatio()
+        ratio = self.pix_ratio or pm.devicePixelRatio()
+        pw = pm.width() / ratio
+        ph = pm.height() / ratio
         return (self.width() - pw) / 2, (self.height() - ph) / 2, pw, ph
 
     def _frac_clamped(self, pos) -> QPointF:
@@ -427,18 +431,35 @@ class PageView(QLabel):
             p.end()
 
 
-class _UpdateCheckThread(QThread):
+class _UpdateCheckThread(QObject):
+    """最新版の確認を裏で行う。QThread は動いている最中に捨てると、アプリごと異常終了する（ネットワークが遅い PC で、
+    起動してすぐ閉じたときに起きる）ので、終了を待たせない Python のデーモンスレッドを使う。"""
+
     done = Signal(object, str)   # UpdateInfo | None, エラー文
 
     def __init__(self, current: str, fetch, parent=None):
         super().__init__(parent)
         self._current, self._fetch = current, fetch
+        self._thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def isRunning(self) -> bool:
+        return self._thread.is_alive()
+
+    def wait(self):
+        self._thread.join()
 
     def run(self):
         try:
-            self.done.emit(updater.check_for_update(self._current, self._fetch), "")
+            result = updater.check_for_update(self._current, self._fetch), ""
         except Exception as e:
-            self.done.emit(None, updater.describe_error(e))
+            result = None, updater.describe_error(e)
+        try:
+            self.done.emit(*result)
+        except RuntimeError:        # 確認の途中でウィンドウが閉じられた
+            pass
 
 
 class _DownloadThread(QThread):
@@ -508,6 +529,18 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(1500, lambda: self.check_for_update(manual=False))   # 起動直後は画面を優先
         # 起動時は印鑑パネルを閉じておく（押印モードに入ると自動で開く。メニュー「印鑑 > 印鑑パネルを表示」でも開ける）
         self.stamp_dock.hide()
+        if self.stamp_lib.broken_file:
+            QTimer.singleShot(0, self._tell_broken_stamps)
+
+    def _tell_broken_stamps(self):
+        if self.stamp_lib.unreadable:
+            QMessageBox.warning(self, "電子印鑑", "印鑑データのファイルを開けなかったため、仮の印鑑で起動しました（ほかのソフトが使用中の可能性があります）。\n"
+                                "元の印鑑は消えていません。少し待ってから、アプリを起動し直してください。\n\n"
+                                f"{self.stamp_lib.broken_file}")
+            return
+        QMessageBox.warning(self, "電子印鑑", "保存してある印鑑データを読めなかったため、最初の印鑑に戻して起動しました。\n"
+                            "書き出しておいた印鑑データ（JSON）があれば、「インポート」で戻せます。\n\n"
+                            f"読めなかったファイルは消さずに残してあります:\n{self.stamp_lib.broken_file}")
 
     # ------------------------------------------------------------ UI
     def _build_ui(self):
@@ -967,12 +1000,12 @@ class MainWindow(QMainWindow):
         if not path:
             return
         self._save_layout()
-        self.model.modified = False   # 確認済みなので closeEvent で再度聞かない
         try:
             self._launch_installer(path)
         except Exception as e:
             self._error(e)
             return
+        self.model.modified = False   # 確認済みなので closeEvent で再度聞かない（起動できなかったときは、未保存のまま続ける）
         QTimer.singleShot(0, self.close)
 
     def _download_with_progress(self, info, opener=None) -> str | None:
@@ -1046,7 +1079,11 @@ class MainWindow(QMainWindow):
                 self._error(e)
                 return
         self.current = -1
+        self._drag = None
+        self.sel_annot = None               # 前の PDF で選んでいた書き込みを引き継がない（Delete で別のものが消えないように）
         self._session_stamps = []
+        self.rules.reload_if_changed()
+        self._fill_rule_combo()
         updated = self._refresh_fields(redraw=False)       # 日付の枠を今日の日付に（開いただけでは「変更あり」にしない）
         self.refresh_thumbs(select=[0])
         if updated:
@@ -1079,13 +1116,21 @@ class MainWindow(QMainWindow):
         return self._save_to(self.model.path)
 
     def save_as(self) -> bool:
-        start = self.model.path or "untitled.pdf"
-        path, _ = QFileDialog.getSaveFileName(self, "名前を付けて保存", start, PDF_FILTER)
+        path = self._ask_save_path("名前を付けて保存", self.model.path or "untitled.pdf")
+        return self._save_to(path) if path else False
+
+    def _ask_save_path(self, title: str, start: str) -> str | None:
+        """PDF の保存先を聞く。拡張子が無ければ .pdf を補い、補った名前のファイルが既にあれば上書きしてよいか確かめる
+        （保存の画面が確かめたのは、補う前の名前だけなので）。"""
+        path, _ = QFileDialog.getSaveFileName(self, title, start, PDF_FILTER)
         if not path:
-            return False
+            return None
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
-        return self._save_to(path)
+            if os.path.exists(path) and QMessageBox.question(
+                    self, title, f"{os.path.basename(path)} は既にあります。上書きしますか？") != QMessageBox.Yes:
+                return None
+        return path
 
     # ------------------------------------------------------------ セキュリティ（署名・PIN・記録）
     def _sec(self) -> dict:
@@ -1106,8 +1151,8 @@ class MainWindow(QMainWindow):
             pass
 
     def _ensure_identity(self) -> bool:
-        """署名用の鍵・証明書を用意する（初回は自動で作る）。作れなければ False。"""
-        if self.identity.exists():
+        """署名用の鍵・証明書を用意する（初回と、証明書が壊れているときは自動で作る）。作れなければ False。"""
+        if self.identity.info():
             return True
         sec = self._sec()
         try:
@@ -1126,23 +1171,50 @@ class MainWindow(QMainWindow):
             return None
         visible = None
         reason = "保存"
-        for rec in reversed(self._session_stamps):
-            idx = rec["page"]
-            if not (0 <= idx < self.model.page_count):
-                continue
-            rects = dict(self.model.stamps_on_page(idx))
-            if rec["xref"] in rects:
-                page = self.model.doc[idx]
-                visible = {"page": idx, "box": signing.display_box_to_pdf(page, rects[rec["xref"]]), "png": rec["png"]}
-                reason = f"押印: {rec['name']}"
-                break
+        live = self._live_stamps()
+        if live:
+            rec, idx, rect = live[-1]
+            visible = {"page": idx, "box": signing.display_box_to_pdf(self.model.doc[idx], rect), "png": rec["png"]}
+            reason = f"押印: {rec['name']}"
         name = self.identity.info().get("name", "")
         password, permissions = self.model.password, self.model.permissions
         return lambda data: signing.sign_pdf_bytes(data, self.identity, reason=reason, password=password,
                                                    permissions=permissions if password else None, visible=visible, name=name)
 
+    def _live_stamps(self) -> list[tuple[dict, int, fitz.Rect]]:
+        """この回に押して、今も残っている印影の (記録, 今のページ, 場所)。押した順。
+        取り消したものは入れない。押したあとにページを並べ替えても見つけられるよう、全ページから探す。"""
+        if not self._session_stamps:
+            return []
+        where = {x: (i, r) for i in range(self.model.page_count) for x, r in self.model.stamps_on_page(i)}
+        latest: dict[int, dict] = {}            # 取り消して押し直すと、同じ番号が使い回される。新しい記録だけを見る
+        for rec in self._session_stamps:
+            latest.pop(rec["xref"], None)
+            latest[rec["xref"]] = rec
+        return [(rec, *where[x]) for x, rec in latest.items() if x in where]
+
+    def _confirm_lose_signature(self, path: str) -> bool:
+        """開いている PDF に他の人の有効な署名があり、それを上書きしようとしているなら、失われることを確かめる。
+        このアプリが保存のたびに自動で付けた署名（別の PC のものも含む）は、付け直すものなので聞かない。"""
+        if not self.model.path or os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(self.model.path)):
+            return True
+        others = [s for s in self.sig_status if s.ok and not s.trusted and not s.field_name.startswith(signing.FIELD_PREFIX)]
+        if not others:
+            return True
+        names = "、".join(dict.fromkeys(s.signer or "名前なし" for s in others))
+        return QMessageBox.question(
+            self, "電子署名", literal(f"この PDF には、ほかの人の電子署名（{names}）があります。\n上書き保存すると、その署名は失われて元に戻せません。\n"
+                                  "署名を残すには「名前を付けて保存」で別のファイルにしてください。\n\n上書きしますか？"),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+
     def _save_to(self, path: str) -> bool:
-        signer = self._signer_fn()
+        if not self._confirm_lose_signature(path):
+            return False
+        sign_error = None
+        try:
+            signer = self._signer_fn()
+        except Exception as e:              # 署名の準備でつまずいても、保存そのものは必ずできるようにする
+            signer, sign_error = None, e
         signed = signer is not None
         try:
             try:
@@ -1153,11 +1225,14 @@ class MainWindow(QMainWindow):
                 # 署名に失敗しても保存は済ませる（作業を失わせない）。署名が無いことは知らせる
                 signed = False
                 self.model.save(path)
-                QMessageBox.warning(self, APP_NAME, f"電子署名を付けられなかったため、署名なしで保存しました。\n{e}")
+                sign_error = e
         except Exception as e:
             self._error(e)
             return False
-        n_stamps = len(self._session_stamps)
+        if sign_error is not None:
+            QMessageBox.warning(self, APP_NAME, f"電子署名を付けられなかったため、署名なしで保存しました。\n{sign_error}\n\n"
+                                "続くときは「セキュリティ」の「証明書を作り直す」を試してください。")
+        n_stamps = len(self._live_stamps())
         try:
             digest = secure_store.file_sha256(path)
         except OSError:
@@ -1271,17 +1346,15 @@ class MainWindow(QMainWindow):
         sel = self.thumbs.selected_indices()
         if not sel:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "選択ページを抽出", "extract.pdf", PDF_FILTER)
+        path = self._ask_save_path("選択ページを抽出", "extract.pdf")
         if not path:
             return
-        if not path.lower().endswith(".pdf"):
-            path += ".pdf"
         try:
             self.model.extract(sel, path)
         except Exception as e:
             self._error(e)
             return
-        self.statusBar().showMessage(f"{len(sel)} ページを抽出: {path}", 4000)
+        self.statusBar().showMessage(f"{len(sel)} ページを抽出: {path}" + ("（元の PDF と同じパスワード付き）" if self.model.password else ""), 6000)
 
     # ------------------------------------------------------------ 印刷
     def print_dialog(self, model: PdfModel | None = None):
@@ -1331,6 +1404,9 @@ class MainWindow(QMainWindow):
         if rng == QPrinter.Selection:
             return [i for i in self.thumbs.selected_indices() if 0 <= i < n]
         if rng == QPrinter.PageRange:
+            ranges = printer.pageRanges()           # 「1,3-5」のような飛び飛びの指定
+            if len(ranges.toRangeList()) > 1:
+                return [i for i in range(n) if ranges.contains(i + 1)]
             lo, hi = printer.fromPage(), printer.toPage()
             if lo <= 0 and hi <= 0:
                 return list(range(n))
@@ -1354,9 +1430,15 @@ class MainWindow(QMainWindow):
                     printer.newPage()
                 rect = doc[idx].rect
                 landscape = rect.width > rect.height
-                area = printer.pageRect(QPrinter.DevicePixel)
+                # 描画の原点は印刷できる範囲の左上。pageRect は用紙の左上から測った値なので、原点を合わせる
+                # （そのまま使うと余白が二重に付き、右と下が印刷できる範囲からはみ出して欠ける）
+                area = QRectF(QPointF(0, 0), printer.pageRect(QPrinter.DevicePixel).size())
                 area_landscape = area.width() > area.height()
-                img = pix_to_qimage(model.render(idx, scale=dpi / 72))
+                # 用紙に収めたときの大きさに合わせて描く（小さい原稿は拡大でぼやけず、大きい図面は無駄に巨大な画像にならない）
+                pw, ph = area.width() / printer.resolution() * 72, area.height() / printer.resolution() * 72      # 印刷できる範囲 (pt)
+                if landscape != area_landscape:
+                    pw, ph = ph, pw
+                img = pix_to_qimage(model.render(idx, scale=dpi / 72 * min(pw / (rect.width or 1), ph / (rect.height or 1))))
                 painter.save()
                 painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
                 if landscape != area_landscape:
@@ -1771,7 +1853,7 @@ class MainWindow(QMainWindow):
         self._log("stamp", stamp=stamp.name, stamp_id=stamp.id, kind=stamp.kind, file=self.model.path or "",
                   page=index + 1, pos=[round(center[0], 1), round(center[1], 1)], size_mm=round(st["size_mm"], 1),
                   pin=bool(stamp.require_pin))
-        self.refresh_thumbs(select=[index], keep_view=True)
+        self._refresh_page(index)
         self.statusBar().showMessage(f"押印しました（ページ {index + 1}）。続けてクリックで押印、Esc で終了", 5000)
 
     def _on_page_context(self, index: int, frac: QPointF, gpos: QPoint):
@@ -2444,9 +2526,14 @@ class MainWindow(QMainWindow):
 
     def edit_field(self, index: int, annot: dict):
         """枠のルールを選び直す。"""
-        names = [r.name for r in self.rules.rules]
-        cur = self.rules.get(str(annot["field"].get("id")))
-        choice = self._ask_choice("差し替え枠", "この枠に入れるもの（ルール）:", names, names.index(cur.name) if cur else 0)
+        names: list[str] = []
+        for r in self.rules.rules:              # 同じ名前のルールがあっても選び分けられるように、番号を付ける
+            label, k = r.name, 2
+            while label in names:
+                label, k = f"{r.name} ({k})", k + 1
+            names.append(label)
+        cur = next((i for i, r in enumerate(self.rules.rules) if r.id == str(annot["field"].get("id"))), 0)
+        choice = self._ask_choice("差し替え枠", "この枠に入れるもの（ルール）:", names, cur)
         if choice is None:
             return
         rule = self.rules.rules[names.index(choice)]
@@ -2484,6 +2571,8 @@ class MainWindow(QMainWindow):
 
     def edit_rules(self):
         """ルールの管理。閉じたあと、枠のルールの一覧と、開いている文書の枠の中身を合わせ直す。"""
+        if self.rules.reload_if_changed():
+            self._fill_rule_combo()
         dlg = RulesDialog(self.rules, self, select_id=self.cb_rule.currentData())
         if self._exec_dialog(dlg) != QDialog.Accepted:
             return
@@ -2499,6 +2588,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "差し替え印刷", "この PDF には差し替え枠がありません。\n"
                                     "「差し替え」タブの「枠を置く」で、日付や宛先などの枠を置いてから使います。")
             return
+        if self.rules.reload_if_changed():
+            self._fill_rule_combo()
         rows: list[tuple[fields.Rule, str]] = []
         seen: set[str] = set()
         for f in found:
@@ -2528,12 +2619,11 @@ class MainWindow(QMainWindow):
                 self.print_dialog(filled)
             else:
                 base = os.path.splitext(os.path.basename(self.model.path))[0] if self.model.path else "無題"
-                path, _ = QFileDialog.getSaveFileName(self, "内容を入れた PDF を保存", f"{base}_{datetime.date.today():%Y%m%d}.pdf", PDF_FILTER)
+                path = self._ask_save_path("内容を入れた PDF を保存", f"{base}_{datetime.date.today():%Y%m%d}.pdf")
                 if path:
-                    if not os.path.splitext(path)[1]:
-                        path += ".pdf"
                     if self.model.path and os.path.abspath(path) == os.path.abspath(self.model.path):
                         raise ValueError("開いている PDF（雛形）と同じ名前には保存できません。別の名前にしてください。")
+                    filled.release_fields()         # 控えなので、後日開いても日付などが変わらないようにする
                     filled.save(path)
                     self.statusBar().showMessage(f"内容を入れた PDF を保存しました: {path}", 6000)
         except Exception as e:
@@ -2631,6 +2721,8 @@ class MainWindow(QMainWindow):
         page = item.data(0, Qt.UserRole + 1)
         if page is not None and 0 <= page < self.model.page_count:
             self.goto(page)
+        else:
+            self.statusBar().showMessage("この項目の行き先は、この PDF の中のページではありません（ページが削除されたか、外部へのリンクです）", 6000)
         self._update_actions()
 
     def add_bookmark(self, index: int | None = None):
@@ -2714,9 +2806,9 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._error(e)
             return
-        rec = next((r for r in self._session_stamps if r["xref"] == xref and r["page"] == index), None)
+        rec = next((r for r in reversed(self._session_stamps) if r["xref"] == xref), None)
         self._log("unstamp", stamp=rec["name"] if rec else "", file=self.model.path or "", page=index + 1)
-        self.refresh_thumbs(select=[index], keep_view=True)
+        self._refresh_page(index)
         self.statusBar().showMessage(f"押印を取り消しました（ページ {index + 1}）。Ctrl+Z で戻せます", 5000)
 
     # ------------------------------------------------------------ 表示
@@ -2847,9 +2939,12 @@ class MainWindow(QMainWindow):
             key = (round(k, 4), dpr)
             if v.rendered_key == key:
                 continue
-            pix = self.model.render(v.index, scale=k * dpr)
+            area = max(1.0, float(v.width()) * v.height())
+            density = min(dpr, (MAX_VIEW_PIXELS / area) ** 0.5)
+            pix = self.model.render(v.index, scale=k * density)
             qp = QPixmap.fromImage(apply_display_mode(pix, self.display_mode))
-            qp.setDevicePixelRatio(dpr)
+            qp.setDevicePixelRatio(density)
+            v.pix_ratio = density if density < dpr else None
             v.setPixmap(qp)
             v.rendered_key = key
             v.set_field_rects([self._frac_rect(v.index, a["rect"]) for a in self.model.annots_on_page(v.index) if a.get("field")])
@@ -3001,6 +3096,25 @@ class MainWindow(QMainWindow):
         event.acceptProposedAction()
 
 
+def install_error_dialog(window):
+    """どこでも受け止められなかったエラーを画面に出す。配布用の exe には文字の出力先が無く、そのままだと
+    「押しても何も起きない」ように見えるため。マウスを動かすたびに起きるようなエラーで画面が埋まらないよう、
+    表示中と、同じエラーを閉じてから 5 秒間は出さない。"""
+    state = {"open": False, "last": None, "until": 0.0}
+
+    def hook(kind, value, tb):
+        sys.__excepthook__(kind, value, tb)
+        key = (kind, str(value))
+        if not issubclass(kind, Exception) or state["open"] or (key == state["last"] and time.monotonic() < state["until"]):
+            return
+        state["open"] = True
+        try:
+            QMessageBox.critical(window, APP_NAME, literal(f"操作を完了できませんでした。\n{value or kind.__name__}"))
+        finally:
+            state.update(open=False, last=key, until=time.monotonic() + 5)
+    sys.excepthook = hook
+
+
 def main():
     if "--selftest" in sys.argv:
         # 配布用 exe の自己診断（CI 用）。画面を出さずに書き込み機能を試し、結果をファイルに書いて終了する
@@ -3012,6 +3126,7 @@ def main():
     app.setApplicationVersion(__version__)
     app.setWindowIcon(app_icon())
     w = MainWindow()
+    install_error_dialog(w)
     w.show()
     if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
         w.open_file(sys.argv[1])

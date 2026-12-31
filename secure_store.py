@@ -201,15 +201,16 @@ class AuditLog:
         if not os.path.exists(self.path):
             return []
         out = []
-        with open(self.path, encoding="utf-8") as f:
+        with open(self.path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    out.append(json.loads(line))
-                except json.JSONDecodeError:
-                    out.append({"event": "(壊れた行)", "raw": line})
+                    rec = json.loads(line)
+                except ValueError:
+                    rec = None
+                out.append(rec if isinstance(rec, dict) else {"event": "(壊れた行)", "raw": line})
         return out
 
     def verify(self) -> tuple[bool, int | None]:
@@ -224,9 +225,9 @@ class AuditLog:
                     continue
                 try:
                     rec = json.loads(raw.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                except ValueError:
                     return False, no
-                if rec.get("prev") != prev:
+                if not isinstance(rec, dict) or rec.get("prev") != prev:
                     return False, no
                 prev = hashlib.sha256(raw).hexdigest()
         return True, None

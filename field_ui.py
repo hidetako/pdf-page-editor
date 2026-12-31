@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import html
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -256,7 +257,7 @@ class FillDialog(QDialog):
                 if rule.kind == "fixed":
                     ed.setToolTip("ここで直した内容は、次回からも使います")
             note = {"date": "自動", "fixed": "毎回同じ", "ask": "毎回入力"}.get(rule.kind, "")
-            label = QLabel(f"{rule.name}\n<span style='color:#808080'>{note}</span>".replace("\n", "<br>"), inner)
+            label = QLabel(f"{html.escape(rule.name)}\n<span style='color:#808080'>{note}</span>".replace("\n", "<br>"), inner)
             label.setTextFormat(Qt.RichText)
             others = [h for h in rule.history if h != value] if rule.kind == "fixed" else []
             if others:

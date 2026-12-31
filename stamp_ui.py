@@ -249,7 +249,8 @@ class StampDock(QWidget):
         self.sp_size.setToolTip("押す大きさ(mm)。0 のままなら印鑑ごとの設定値を使う")
         form.addRow("押印サイズ", self.sp_size)
         self.date = QDateEdit(QDate.currentDate()); self.date.setCalendarPopup(True); self.date.setDisplayFormat("yyyy/MM/dd")
-        self.date.setToolTip("データネーム印に入る日付。既定は今日")
+        self.date.setToolTip("データネーム印に入る日付。既定は今日（自分で変えるまでは、日付が変わると自動で新しい日付になります）")
+        self._auto_date = self.date.date()          # アプリが入れた「今日」。これと違えば、利用者が選んだ日付
         form.addRow("日付", self.date)
         self.sl_opacity = QSlider(Qt.Horizontal); self.sl_opacity.setRange(20, 100); self.sl_opacity.setValue(100)
         self.sl_opacity.setToolTip("印影の濃さ。左ほど薄く、下の文字が透けて見える")
@@ -299,15 +300,17 @@ class StampDock(QWidget):
             s.require_pin = False
             return False
         self.lib.set_pin(pin)
-        if self.audit is not None:
-            self.audit.append("pin_set")
+        self._log("pin_set")
         return True
 
     def _log(self, event: str, s: Stamp | None = None, **data):
         if self.audit is not None:
             if s is not None:
                 data.setdefault("stamp", s.name); data.setdefault("stamp_id", s.id)
-            self.audit.append(event, **data)
+            try:
+                self.audit.append(event, **data)
+            except OSError:             # 記録できなくても、操作そのものは続ける
+                pass
 
     def new_stamp(self):
         dlg = StampEditDialog(Stamp(), self)
@@ -326,7 +329,11 @@ class StampDock(QWidget):
             new = dlg.collect(); self._ensure_pin_for(new)
             if s.require_pin != new.require_pin:
                 self._log("stamp_edit", new, detail=("PIN を求める" if new.require_pin else "PIN を求めない"))
-            self.lib.stamps[self.lib.stamps.index(s)] = new
+            i = next((k for k, t in enumerate(self.lib.stamps) if t.id == s.id), None)
+            if i is None:
+                self.lib.stamps.append(new)
+            else:
+                self.lib.stamps[i] = new
             self.lib.save(); self.refresh(new.id)
 
     def dup_stamp(self):
@@ -429,11 +436,25 @@ class StampDock(QWidget):
             return
         path, _ = QFileDialog.getSaveFileName(self, "印鑑データをエクスポート", "stamps.json", "JSON (*.json)")
         if path:
-            self.lib.export(path)
+            try:
+                self.lib.export(path)
+            except OSError as e:
+                QMessageBox.critical(self, "エラー", f"書き出せませんでした。\n{e}")
+                return
             self._log("export", file=path, detail=f"{len(self.lib.stamps)} 個")
 
     # ---------------------------------------------------------- 押印
+    def sync_date(self) -> None:
+        """アプリを開いたまま日をまたいだとき、日付印の日付を今日に進める（利用者が別の日付を選んでいるときは変えない）。"""
+        today = QDate.currentDate()
+        if self._auto_date != today:
+            follow = self.date.date() == self._auto_date
+            self._auto_date = today
+            if follow:
+                self.date.setDate(today)
+
     def settings(self) -> dict:
+        self.sync_date()
         s = self.current_stamp()
         size = self.sp_size.value()
         return {

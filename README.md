@@ -116,6 +116,7 @@ exe とインストーラーには発行元の電子署名を付けている。�
 - `stamp_ui.py` : 印鑑パネルと印鑑編集ダイアログ
 - `secure_store.py` : 印影・署名鍵の保護（DPAPI / 鍵ファイル）、PIN のハッシュ、押印の記録（ハッシュ連鎖）
 - `links.py` : PDF の中のリンクの読み取りと、開いてよい行き先かの判定
+- `outline.py` : しおり（目次）の項目を 1 つずつ足す・消す・名前を変える（ほかの項目の行き先や色を変えない。Qt 非依存）
 - `signing.py` : PDF の電子署名と検証（pyHanko、自己署名証明書）
 - `security_ui.py` : セキュリティ設定・PIN・押印の記録・署名の状態の画面
 - `fonts.py`    : 書き込み用フォントの検出と、埋め込みフォントでの文字の描画（Qt 非依存）
@@ -129,7 +130,7 @@ exe とインストーラーには発行元の電子署名を付けている。�
 - `app.py`      : PySide6 GUI 本体
 - `installer/PdfPageEditor.iss` : Inno Setup のインストーラー定義
 - `updater.py`   : 自動アップデート（GitHub Releases の確認とダウンロード、Qt 非依存）
-- `tests/test_model.py`, `tests/test_stamps.py`, `tests/test_notes_toc.py`, `tests/test_updater.py`, `tests/test_write.py`, `tests/test_fields.py`, `tests/test_security.py`, `tests/test_links.py` : 自動テスト（直接実行）
+- `tests/test_model.py`, `tests/test_stamps.py`, `tests/test_notes_toc.py`, `tests/test_updater.py`, `tests/test_write.py`, `tests/test_fields.py`, `tests/test_security.py`, `tests/test_links.py`, `tests/test_audit.py` : 自動テスト（直接実行）
 - `tests/test_e2e_gui.py` : GUI の E2E テスト（オフスクリーンで実際の画面を操作。`E2E_SHOTS=出力先` で各段階のスクリーンショットを保存）
 
 ## ライセンス

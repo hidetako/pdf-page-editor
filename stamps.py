@@ -11,6 +11,7 @@ import json
 import math
 import os
 import random
+import time
 import uuid
 from dataclasses import asdict, dataclass, field, fields
 
@@ -72,8 +73,30 @@ class Stamp:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Stamp":
-        allowed = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in d.items() if k in allowed})
+        """辞書から作る。値の形が違うものは既定値にする（1 つでも壊れた印鑑があると、一覧の表示や起動ができなくなるため）。"""
+        if not isinstance(d, dict):
+            raise ValueError("印鑑データの形が正しくありません。")
+        base = cls()
+
+        def num(key: str, lo: float, hi: float) -> float:
+            v = d.get(key)
+            ok = isinstance(v, (int, float)) and math.isfinite(v)
+            return min(hi, max(lo, float(v))) if ok else getattr(base, key)
+
+        def text(key: str) -> str:
+            return d[key] if isinstance(d.get(key), str) else getattr(base, key)
+
+        lines, color = d.get("lines"), d.get("color")
+        kind, date_format = text("kind"), text("date_format")
+        return cls(
+            name=text("name"), kind=kind if kind in KINDS else base.kind,
+            lines=[str(x) for x in lines] if isinstance(lines, (list, tuple)) else ([lines] if isinstance(lines, str) else base.lines),
+            size_mm=num("size_mm", 1.0, 500.0), height_mm=num("height_mm", 0.0, 500.0),
+            color=[min(1.0, max(0.0, float(c))) for c in color[:3]] if isinstance(color, (list, tuple)) and len(color) >= 3
+            and all(isinstance(c, (int, float)) and math.isfinite(c) for c in color[:3]) else base.color,
+            border=num("border", 0.0, 20.0), date_format=date_format if date_format in DATE_FORMATS else base.date_format,
+            font_scale=num("font_scale", 0.1, 5.0), image_b64=text("image_b64"), recolor=bool(d.get("recolor", False)),
+            require_pin=bool(d.get("require_pin", False)), id=text("id") or base.id)
 
     def size_pt(self) -> tuple[float, float]:
         w = self.size_mm * MM
@@ -315,6 +338,10 @@ LEGACY_FILE = "stamps.json"        # 1.7 までの平文ファイル（見つけ
 LOG_FILE = "stamp_log.jsonl"       # 押印・保存・PIN の記録
 
 
+class _CannotOpen(OSError):
+    """印影ファイルを開くこと自体ができない。"""
+
+
 class StampLibrary:
     """印鑑の一覧。ファイルは secure_store で保護して保存する（この PC のこのユーザーだけが読める）。
 
@@ -326,6 +353,11 @@ class StampLibrary:
         self.stamps: list[Stamp] = []
         self.pin_record: dict | None = None
         self.migrated_from: str | None = None   # 平文ファイルから移行したときのパス
+        self.broken_file: str | None = None     # 読めなかったファイルを取り置いた場所（起動後に知らせる）
+        self.unreadable = False                 # ファイルを開くこと自体ができなかった（中身は無事かもしれないので、上書きしない）
+        self._synced: dict[str, dict] = {}      # 最後にファイルと一致していたときの印鑑（番号 → 中身）
+        self._synced_pin: dict | None = None
+        self._stat: tuple | None = None
         self.load()
 
     def _legacy_path(self) -> str | None:
@@ -334,11 +366,54 @@ class StampLibrary:
             return legacy if os.path.exists(legacy) else None
         return None
 
-    def load(self) -> None:
+    def _file_stat(self) -> tuple | None:
+        try:
+            st = os.stat(self.path)
+            return st.st_mtime_ns, st.st_size, st.st_ino
+        except OSError:
+            return None
+
+    def _read(self) -> tuple[list[Stamp], dict | None]:
         import secure_store
+        for wait in (0.1, 0.3, 0.6, None):      # ウイルス対策ソフトなどが、短い間だけ掴んでいることがある
+            try:
+                with open(self.path, "rb"):
+                    break
+            except OSError as e:
+                if wait is None:
+                    raise _CannotOpen(str(e)) from e
+                time.sleep(wait)
+        data = json.loads(secure_store.read_protected(self.path).decode("utf-8"))
+        pin = data.get("pin")
+        return [Stamp.from_dict(d) for d in data.get("stamps", []) if isinstance(d, dict)], pin if isinstance(pin, dict) else None
+
+    def _mark_synced(self) -> None:
+        self._synced = {s.id: s.to_dict() for s in self.stamps}
+        self._synced_pin = self.pin_record
+        self._stat = self._file_stat()
+
+    def _set_aside(self) -> None:
+        """読めない印影ファイルを別名で取り置く（消さない。Windows のパスワードの再設定などで、あとから戻せる場合があるため）。"""
+        broken = f"{self.path}.broken-{_dt.datetime.now():%Y%m%d%H%M%S}"
+        os.replace(self.path, broken)
+        self.broken_file = broken
+
+    def load(self) -> None:
         legacy = None
         if os.path.exists(self.path):
-            data = json.loads(secure_store.read_protected(self.path).decode("utf-8"))
+            try:
+                self.stamps, self.pin_record = self._read()
+                self._mark_synced()
+                return
+            except _CannotOpen:
+                self.broken_file, self.unreadable = self.path, True
+                self.stamps = default_stamps()
+                return
+            except Exception:           # 壊れている・別のユーザーの保護で開けない。ここで止まるとアプリ自体が起動できない
+                self._set_aside()
+                self.stamps = default_stamps()
+                self.save()
+                return
         elif (legacy := self._legacy_path()) is not None:
             with open(legacy, encoding="utf-8") as f:
                 data = json.load(f)
@@ -346,7 +421,7 @@ class StampLibrary:
             self.stamps = default_stamps()
             self.save()
             return
-        self.stamps = [Stamp.from_dict(d) for d in data.get("stamps", [])]
+        self.stamps = [Stamp.from_dict(d) for d in data.get("stamps", []) if isinstance(d, dict)]
         self.pin_record = data.get("pin") or None
         if legacy is not None:
             # 平文のファイルを保護した形に置き換える（元の平文は残さない）
@@ -363,9 +438,36 @@ class StampLibrary:
             data["pin"] = self.pin_record
         return data
 
+    def _merge_other_window(self) -> None:
+        """別のウィンドウ（もう 1 つ起動したアプリ）が先に保存していたら、その変更を取り込む。
+        取り込まずに保存すると、向こうで足した印鑑が消える。両方で変えたものは、今保存する側を優先する。"""
+        if self._stat is None or self._file_stat() in (None, self._stat):
+            return
+        try:
+            theirs, their_pin = self._read()
+        except Exception:
+            return
+        base = self._synced
+        disk = {s.id: s for s in theirs}
+        merged = []
+        for s in self.stamps:
+            if s.id not in base or s.to_dict() != base[s.id]:
+                merged.append(s)                    # こちらで足した・変えた
+            elif s.id in disk:
+                merged.append(disk[s.id])           # こちらは変えていない → 向こうの内容
+        mine = {s.id for s in self.stamps}
+        merged += [s for s in theirs if s.id not in mine and s.id not in base]      # 向こうで足した
+        self.stamps = merged
+        if self.pin_record == self._synced_pin:
+            self.pin_record = their_pin
+
     def save(self) -> None:
         import secure_store
+        if self.unreadable:
+            raise OSError("印鑑データのファイルを開けないため、変更を保存できません。アプリを起動し直してください。")
+        self._merge_other_window()
         secure_store.write_protected(self.path, json.dumps(self._payload(), ensure_ascii=False, indent=2).encode("utf-8"))
+        self._mark_synced()
 
     # ---- PIN
     @property
@@ -400,17 +502,26 @@ class StampLibrary:
         else:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            items = data.get("stamps", data if isinstance(data, list) else [])
+            items = data.get("stamps", []) if isinstance(data, dict) else data
+            if not isinstance(items, list):
+                raise ValueError("印鑑データの形が正しくありません。")
+        new = [Stamp.from_dict(d) for d in items]
+        for s in new:
+            if s.kind == "image":
+                try:
+                    fitz.Pixmap(base64.b64decode(s.image_b64))
+                except Exception:
+                    raise ValueError(f"「{s.name}」の画像を読めません。") from None
+        if not new:
+            raise ValueError("印鑑データが入っていません。")
         ids = {s.id for s in self.stamps}
-        n = 0
-        for d in items:
-            s = Stamp.from_dict(d)
+        for s in new:
             if s.id in ids:
                 s.id = uuid.uuid4().hex
-            self.stamps.append(s)
-            n += 1
+            ids.add(s.id)
+        self.stamps.extend(new)
         self.save()
-        return n
+        return len(new)
 
 
 def import_entstmp(path: str, size_mm: float = 15.0) -> list[Stamp]:
