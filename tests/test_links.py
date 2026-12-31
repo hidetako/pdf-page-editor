@@ -57,6 +57,14 @@ def test_internal():
     assert [k.page for k in links.page_links(d, 0)] == [3, 1] == [k.page for k in links.page_links(reopen(d), 0)]
     d.delete_page(3)
     assert [k.page for k in links.page_links(d, 0) if k.kind == "page"] == [1], "行き先が消えたリンクは移動しない"
+    # 名前付きの行き先も、ページの追加・削除のあとに追いかける
+    d = make_doc(["/A<</S/GoTo/D(s)>>", "/Dest[{3}/XYZ 0 242 0]"])
+    d.xref_set_key(d.pdf_catalog(), "Names", f"<</Dests<</Names[(s)[{d[3].xref} 0 R/XYZ 0 242 0]]>>>>")
+    d.xref_set_key(d.pdf_catalog(), "Dests", "<</zz[0/Fit]>>")
+    d = reopen(d)
+    for change, want in ((lambda: None, 3), (lambda: d.delete_page(1), 2), (lambda: d.new_page(1), 3), (lambda: d.new_page(1), 4)):
+        change()
+        assert [k.page for k in links.page_links(d, 0)] == [want, want], want
     print("  internal links OK")
 
 

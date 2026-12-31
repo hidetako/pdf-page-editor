@@ -102,8 +102,18 @@ def classify_external(uri: str) -> tuple[str, str, int, str]:
     return "file", path, _fragment_page(fragment), ""
 
 
-def _resolve_internal(doc: fitz.Document, uri: str) -> tuple[int, float | None]:
-    """"#..." の行き先を (ページ番号, 高さ) にする。見つからなければ (-1, None)。"""
+def _names(doc: fitz.Document) -> dict:
+    """名前付きの行き先の一覧。PyMuPDF は最初の結果を覚えたままにするので、ページを足し引きした後も正しいよう、毎回取り直す。"""
+    if hasattr(doc, "_resolved_names"):
+        del doc._resolved_names
+    try:
+        return doc.resolve_names()
+    except Exception:
+        return {}
+
+
+def _resolve_internal(doc: fitz.Document, uri: str, names: dict | None = None) -> tuple[int, float | None]:
+    """"#..." の行き先を (ページ番号, 高さ) にする。見つからなければ (-1, None)。names は _names の結果（使い回し用）。"""
     try:
         page, _x, y = doc.resolve_link(uri)
     except Exception:
@@ -114,10 +124,7 @@ def _resolve_internal(doc: fitz.Document, uri: str) -> tuple[int, float | None]:
     if not m:
         return -1, None
     # 古い形式と新しい形式の名前の一覧が両方ある PDF では、MuPDF が片方しか調べない。もう一方も調べる
-    try:
-        dest = doc.resolve_names().get(unquote(m.group(1)))
-    except Exception:
-        dest = None
+    dest = (_names(doc) if names is None else names).get(unquote(m.group(1)))
     if not dest or not 0 <= dest.get("page", -1) < doc.page_count:
         return -1, None
     if "dest" in dest or not any(dest.get("to") or ()):     # /Fit など、位置の指定が無いもの（(0, 0) で返る）
@@ -134,6 +141,7 @@ def page_links(doc: fitz.Document, index: int) -> list[Link]:
     """ページにあるリンクの一覧。"""
     page = doc[index]
     out: list[Link] = []
+    names = None
     item = page.load_links()
     while item:
         rect, uri = fitz.Rect(item.rect).normalize(), item.uri or ""
@@ -143,7 +151,9 @@ def page_links(doc: fitz.Document, index: int) -> list[Link]:
             else:
                 kind, target, dest, reason = classify_external(uri)
             if kind == "page":
-                n, y = _resolve_internal(doc, uri) if dest is None else (dest, None)
+                if names is None and uri.startswith("#nameddest="):
+                    names = _names(doc)
+                n, y = _resolve_internal(doc, uri, names) if dest is None else (dest, None)
                 if 0 <= n < doc.page_count:
                     out.append(Link(rect, "page", n, y))
                 else:
