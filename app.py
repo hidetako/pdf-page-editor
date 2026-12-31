@@ -642,7 +642,7 @@ class MainWindow(QMainWindow):
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.timeout.connect(self._on_scrolled)
         self.scroll.verticalScrollBar().valueChanged.connect(lambda _: self._scroll_timer.start(30))
-        self._pin_current: int | None = None
+        self._pin_current: int | None = None    # ページの移動で合わせたスクロール位置（そこから動くまで、現在ページを変えない）
 
         split = QSplitter()
         split.addWidget(self.thumbs)
@@ -2251,8 +2251,8 @@ class MainWindow(QMainWindow):
         self.goto(page)
         if frac > 0:
             top = self._page_top(page) + min(1.0, frac) * self.views[page].height()
-            self._pin_current = page
             self.scroll.verticalScrollBar().setValue(max(0, round(top) - PAGE_GAP))
+            self._pin_current = self.scroll.verticalScrollBar().value()
             self._scroll_timer.start(30)
             self._render_visible()
         self._update_actions()
@@ -3188,9 +3188,10 @@ class MainWindow(QMainWindow):
         self._render_visible()
         if not self.views:
             return
-        if self._pin_current is not None:
-            # 直前の goto のスクロールでは現在ページを変えない（末尾の短いページは上端まで来られないため）
-            self._pin_current = None
+        pin, self._pin_current = self._pin_current, None
+        if pin is not None and self.scroll.verticalScrollBar().value() == pin:
+            # 直前の goto のスクロールでは現在ページを変えない（末尾の短いページは上端まで来られないため）。
+            # その位置から動いていれば、移動のすぐあとに利用者がスクロールしたので、下の計算で現在ページを決める
             return
         # 一番大きく見えているページを現在ページにする
         vbar = self.scroll.verticalScrollBar()
@@ -3216,7 +3217,7 @@ class MainWindow(QMainWindow):
             self.thumbs.setCurrentRow(index, QItemSelectionModel.NoUpdate)
         else:
             self.thumbs.clearSelection()
-            self.thumbs.setCurrentRow(index)
+            self.thumbs.setCurrentRow(index, QItemSelectionModel.ClearAndSelect)    # 指定しないと、Ctrl を押している間は選択が変わる
         self.thumbs.blockSignals(False)
         self.thumbs.scrollToItem(self.thumbs.item(index))
         self._update_actions()
@@ -3224,8 +3225,8 @@ class MainWindow(QMainWindow):
     def _scroll_to_page(self, index: int):
         if not (0 <= index < len(self.views)):
             return
-        self._pin_current = index
         self.scroll.verticalScrollBar().setValue(max(0, self._page_top(index) - PAGE_GAP))
+        self._pin_current = self.scroll.verticalScrollBar().value()
         self._scroll_timer.start(30)   # 値が変わらなかった場合もピンを消費させる
         self._render_visible()
 
@@ -3248,7 +3249,7 @@ class MainWindow(QMainWindow):
             self._on_current_changed(index)   # currentRowChanged が出ないので直接
             self.thumbs.item(index).setSelected(True)
         else:
-            self.thumbs.setCurrentRow(index)
+            self.thumbs.setCurrentRow(index, QItemSelectionModel.ClearAndSelect)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -3267,8 +3268,8 @@ class MainWindow(QMainWindow):
             frac = (vbar.value() - (self._page_top(idx) - PAGE_GAP)) / self.views[idx].height()
         self._layout_pages()
         if idx >= 0:
-            self._pin_current = idx   # このスクロールでは現在ページを変えない
             vbar.setValue(max(0, int(self._page_top(idx) - PAGE_GAP + frac * self.views[idx].height())))
+            self._pin_current = vbar.value()    # このスクロールでは現在ページを変えない
             self._scroll_timer.start(30)
         self._render_visible()
 

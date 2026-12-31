@@ -1955,6 +1955,8 @@ def main():
     # 何ページも選んだままスクロールしても、選択は残る
     th17.clearSelection(); [th17.item(i).setSelected(True) for i in (1, 3)]; w17.scroll.verticalScrollBar().setValue(w17.scroll.verticalScrollBar().maximum()); wait(80)
     assert th17.selected_indices() == [1, 3] and w17.current > 1, (th17.selected_indices(), w17.current)
+    # ページを移動したすぐあとのスクロールでも、現在ページが追従する
+    w17.goto(0); w17.scroll.verticalScrollBar().setValue(w17.scroll.verticalScrollBar().maximum()); wait(80); assert w17.current > 1, w17.current
     # 書き込みを選んだあとでページを選んだら、「削除」はページに効く
     w17.goto(0); x17 = w17.model.add_shape(0, "rect", (50, 200, 150, 300)); w17._select_annot(0, x17); w17._refresh_page(0)
     QTest.mouseClick(th17.viewport(), Qt.LeftButton, Qt.NoModifier, th17.visualItemRect(th17.item(3)).center()); w17.a_delete.trigger()
