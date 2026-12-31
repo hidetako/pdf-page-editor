@@ -1894,6 +1894,9 @@ def main():
     with open(signed17, "rb") as f_: assert f_.read() == data17, "やめたら元のファイルは変わらない"
     reply[0] = QMessageBox.Yes; assert w17.save() and w17.sig_status[0].trusted
     n17 = len(says); w17.rotate(90); assert w17.save() and len(says) == n17
+    # ほかの人の署名のあとに検証情報や注釈が足されていても（有効でなくても）、上書きの前に聞く
+    st17 = w17.sig_status; w17.sig_status = [signing.SignatureStatus("Contract", "甲", "", "", "", True, True, False)]
+    reply[0] = QMessageBox.No; assert not w17._confirm_lose_signature(signed17); reply[0] = QMessageBox.Yes; w17.sig_status = st17; n17 = len(says)
     # 証明書が壊れていても保存でき、作り直して署名する
     with open(w17.identity.cert_path, "w") as f_: f_.write("broken")
     w17.rotate(90); assert w17.save() and w17.sig_status[0].ok and len(says) == n17
@@ -1903,6 +1906,28 @@ def main():
     w17._set_stamp_mode(False); w17.undo(); w17.model.reorder([1, 2, 3, 4, 0]); w17.refresh_thumbs(select=[0])
     assert [i_ for _r, i_, _b in w17._live_stamps()] == [4]
     assert w17.save() and w17.audit.read()[-1]["stamps"] == 1 and "押印" in w17.sig_status[0].reason
+    # 押した印影は、保存しても見た目が変わらない
+    k17 = PdfModel(); k17.open(signed17); px17 = [np.frombuffer(m_.render(4).samples, np.uint8).astype(int) for m_ in (w17.model, k17)]; k17.close()
+    assert np.abs(px17[0] - px17[1]).max() <= 40
+    # 元に戻す・やり直しで印影が消えた・戻ったことも記録する。保存のあとに取り消しても名前が残る
+    w17._set_stamp_mode(True); w17._on_page_clicked(1, QPointF(0.4, 0.4)); w17._set_stamp_mode(False); w17.undo(); w17.redo()
+    r17 = w17.audit.read()[-3:]; assert [x["event"] for x in r17] == ["stamp", "unstamp", "stamp"] and len({x["stamp"] for x in r17}) == 1 and r17[0]["stamp"], r17
+    assert w17.save(); w17.remove_stamp(1, w17.model.stamps_on_page(1)[-1][0]); assert w17.audit.read()[-1]["stamp"] == r17[0]["stamp"]
+    # 抽出したファイルにも署名し、記録に残す
+    ex17 = os.path.join(audit_dir, "ex.pdf"); QFileDialog.getSaveFileName = staticmethod(lambda *a_, **k: (ex17, ""))
+    w17.refresh_thumbs(select=[0]); w17.extract_selected()
+    assert signing.verify_pdf(ex17, w17.identity)[0].trusted and w17.audit.read()[-1]["detail"] == "ページの抽出"
+    # 別のウィンドウで PIN 付きにした印鑑は、こちらでもすぐ PIN が要る
+    other_lib = appmod.StampLibrary(w17.stamp_lib.path); other_lib.stamps[0].require_pin = True; other_lib.set_pin("1234")
+    real_ask = w17._ask_pin; w17._ask_pin = lambda *a_, **k: None; n_st = len(w17.model.stamps_on_page(1))
+    dock17.list.setCurrentRow(0); w17._set_stamp_mode(True); w17._on_page_clicked(1, QPointF(0.6, 0.6)); w17._set_stamp_mode(False)
+    assert len(w17.model.stamps_on_page(1)) == n_st; w17._ask_pin = real_ask
+    other_lib.stamps[0].require_pin = False; other_lib.set_pin(None)
+    # この PC に内容が無い「決まった文字」は、枠に見えている文字を使って印刷する
+    w17.model.add_text_box(0, (100, 100), "〇〇病院 総務課", field={"id": "unknown", "name": "差出人", "kind": "fixed"})
+    got17 = []; w17._exec_fill_dialog = lambda dlg: got17.append(dlg.values()) or None; w17.fill_print()
+    assert got17 == [{"unknown": "〇〇病院 総務課"}], got17
+    w17.model.modified = False
     # 印刷のページ範囲 1,3
     out17 = os.path.join(audit_dir, "print.pdf"); pr17 = QPrinter(QPrinter.HighResolution)
     pr17.setOutputFormat(QPrinter.PdfFormat); pr17.setOutputFileName(out17); w17.print_pages(pr17, [1])

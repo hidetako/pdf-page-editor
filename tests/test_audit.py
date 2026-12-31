@@ -1,4 +1,5 @@
 """アプリ全体の監査（1.9.0）で見つけた不具合の再発防止テスト。python tests/test_audit.py で実行可。"""
+import datetime
 import hashlib
 import io
 import json
@@ -284,6 +285,124 @@ def test_updater_digest():
     bad = info(digest="sha256:" + "0" * 64)
     assert raises(OSError, lambda: updater.download_installer(bad, opener=lambda _u: io.BytesIO(body)))
     assert info(name="PdfPageEditor-Setup-/../../x.exe").installer_url == ""
+
+
+def sign_external(pdf: bytes, ident, **kw) -> bytes:
+    """ほかのソフトで署名した PDF を作る。"""
+    from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+    from pyhanko.sign import signers
+    return signers.sign_pdf(IncrementalPdfFileWriter(io.BytesIO(pdf)), signers.PdfSignatureMetadata(field_name="Contract"),
+                            signer=ident._signer()).getvalue()
+
+
+def test_save_keeps_look():
+    """押印して署名付きで保存しても、見た目が変わらない（1.8.0 では、縮んだ印影がもう 1 つ重なっていた）。3 mm の印鑑でも署名できる。"""
+    me = signing.SigningIdentity(os.path.join(_TMP, "me2")); me.ensure("Me")
+    for rot, size in ((0, 34), (90, 34), (180, 8.5), (270, 34)):
+        d = doc(); d[0].set_rotation(rot); m = load(d)
+        m.stamp(0, render_png(default_stamps()[2], dpi=300), (150, 150), size, size); before = pixels(m)
+        box = signing.display_box_to_pdf(m.doc[0], m.stamps_on_page(0)[0][1])
+        m.save(signer=lambda b: signing.sign_pdf_bytes(b, me, visible={"page": 0, "box": box}))
+        k = PdfModel(); k.open(m.path)
+        assert np.abs(before - pixels(k)).max() <= 40 and signing.verify_pdf(m.path, me)[0].ok, (rot, size)
+
+
+def test_other_signatures():
+    """空の署名欄は消さない。制限だけが付いた PDF（開くパスワードなし）の署名も調べられる。"""
+    from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+    from pyhanko.pdf_utils.reader import PdfFileReader
+    from pyhanko.pdf_utils.writer import copy_into_new_writer
+    from pyhanko.sign import fields as sf, signers
+    other = signing.SigningIdentity(os.path.join(_TMP, "other2")); other.ensure("Other")
+    w = IncrementalPdfFileWriter(io.BytesIO(doc().tobytes()))
+    sf.append_signature_field(w, sf.SigFieldSpec("契約者署名欄", box=(50, 50, 200, 100))); buf = io.BytesIO(); w.write(buf)
+    d = fitz.open(stream=buf.getvalue(), filetype="pdf")
+    assert signing.strip_signatures(d) == 0 and [x.field_name for x in d[0].widgets()] == ["契約者署名欄"]
+    d = fitz.open(stream=sign_external(buf.getvalue(), other), filetype="pdf")
+    assert signing.strip_signatures(d) == 1
+    w = copy_into_new_writer(PdfFileReader(io.BytesIO(doc().tobytes()))); w.encrypt("owner", ""); buf = io.BytesIO(); w.write(buf)
+    w = IncrementalPdfFileWriter(io.BytesIO(buf.getvalue())); w.encrypt("")
+    data = signers.sign_pdf(w, signers.PdfSignatureMetadata(field_name="C"), signer=other._signer()).getvalue()
+    st, = signing.verify_pdf(data); assert st.ok and st.signer == "Other"
+
+
+def test_seal_text():
+    """印影の文字: 𠮷 などはフォントが無ければ 〓、異体字の指定は無視、縦書きの長音は縦向き、令和より前の日付は平成。"""
+    import stamps
+    assert stamps.missing_chars(["𠮷田", "髙﨑"]) == "𠮷" and stamps.missing_chars(["葛\U000e0100城"]) == ""
+
+    def img(lines, kind="kaku"):
+        p = fitz.Pixmap(render_png(Stamp(kind=kind, lines=lines, size_mm=20), dpi=200))
+        return np.frombuffer(p.samples, np.uint8).reshape(p.height, p.width, p.n)[:, :, -1] > 128
+    assert (img(["𠮷野家"]) == img(["〓野家"])).all() and (img(["葛\U000e0100城"]) == img(["葛城"])).all()
+    bar = img(["ー"])[25:-25, 25:-25]; ys, xs = np.nonzero(bar)
+    assert np.ptp(ys) > 3 * np.ptp(xs), "縦書きの「ー」は縦長"
+    D = datetime.date
+    assert stamps.format_date(D(2019, 4, 30), "reiwa_kanji") == "平成31年4月30日" and stamps.format_date(D(2019, 4, 30), "reiwa") == "H31.4.30"
+    assert stamps.format_date(D(2019, 5, 1), "reiwa_kanji") == "令和元年5月1日"
+
+
+def test_pin_two_windows():
+    """片方のウィンドウで設定した PIN・印鑑の保護は、もう片方にも効く。古いほうから PIN を書き換えられない。"""
+    path = os.path.join(_TMP, "lib3", "stamps.sec"); os.makedirs(os.path.dirname(path))
+    a = StampLibrary(path); b = StampLibrary(path)
+    a.stamps[0].require_pin = True; a.set_pin("1234")
+    assert b.reload_if_changed() and b.has_pin and b.stamps[0].require_pin and not b.reload_if_changed()
+    a.set_pin("5678"); b.set_pin("9999")
+    assert StampLibrary(path).verify_pin("5678"), "同時に変えたら、先に保存されたほうを残す"
+
+
+def test_old_plain_library():
+    """壊れた旧形式のファイルでも起動できる。移行で消せなかった平文は、次の起動で消す。"""
+    for bad in ("", "{", "[]", '{"stamps": 1}'):
+        folder = tempfile.mkdtemp(dir=_TMP); old = os.path.join(folder, "stamps.json")
+        with open(old, "w") as f:
+            f.write(bad)
+        lib = StampLibrary(os.path.join(folder, "stamps.sec"))
+        assert lib.stamps and lib.broken_file and not os.path.exists(old) and os.path.exists(lib.broken_file)
+    with open(old, "w") as f:
+        f.write("{}")
+    os.utime(old, (1, 1)); StampLibrary(os.path.join(folder, "stamps.sec")); assert not os.path.exists(old)
+
+
+def test_damaged_rules():
+    path = os.path.join(_TMP, "rules2.json"); b = fields.RuleBook(path); b.add("甲"); b.add("乙"); b.save()
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    del data["rules"][-1]["name"]; data["rules"][0] = 5; data["rules"][1]["offset"] = float("inf")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    b = fields.RuleBook(path); assert "甲" in [r.name for r in b.rules] and b.rules[-1].name == "名前なし"
+    with open(path, "w") as f:
+        f.write("{")
+    b = fields.RuleBook(path); assert b.broken_file and os.path.exists(b.broken_file); b.save()
+    fields.open = lambda *a, **k: (_ for _ in ()).throw(PermissionError(13, "使用中"))
+    try:
+        b = fields.RuleBook(path)
+    finally:
+        del fields.open
+    assert b.unreadable and raises(OSError, b.save) and b.reload_if_changed() and not b.unreadable
+
+
+def test_empty_fields():
+    """空のままの差し替え枠は、枠の線も背景も残さない。壊れた番号の枠でも、中身を入れられる。"""
+    m = load(doc()); m.add_text_box(0, (50, 50), "x", field={"id": ["a"], "name": "n", "kind": "ask", "offset": float("inf")}, border=(1, 0, 0), fill=(1, 1, 0))
+    f, = m.fields(); rule = fields.rule_from_spec(f["field"]); assert rule.id == f["field"]["id"]
+    assert m.set_field_texts({rule.id: "y"}) == 1 and m.fields()[0]["text"] == "y"
+    m.set_field_texts({rule.id: ""}); assert m.drop_empty_fields() == 1 and not m.annots_on_page(0)
+
+
+def test_log_two_processes():
+    """2 つのアプリが同時に書いても、つながりが切れない。途中で切れた行のあとも、新しい記録は読める。"""
+    import subprocess
+    path = os.path.join(_TMP, "two.jsonl")
+    code = f"import sys; sys.path.insert(0, {os.path.dirname(os.path.dirname(os.path.abspath(__file__)))!r}); import secure_store as s; log = s.AuditLog({path!r}); [log.append('x', n=i) for i in range(60)]"
+    ps = [subprocess.Popen([sys.executable, "-c", code]) for _ in range(3)]
+    assert all(p.wait(60) == 0 for p in ps)
+    log = secure_store.AuditLog(path); assert len(log.read()) == 180 and log.verify() == (True, None), log.verify()
+    with open(path, "ab") as f:
+        f.write(b'{"half')
+    log.append("after"); assert log.read()[-1]["event"] == "after" and len(log.read()) == 182
 
 
 if __name__ == "__main__":

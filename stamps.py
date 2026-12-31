@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import datetime as _dt
+import functools
 import json
 import math
 import os
@@ -17,6 +18,9 @@ from dataclasses import asdict, dataclass, field, fields
 
 import numpy as np
 import pymupdf as fitz
+
+import fields as field_rules
+import fonts
 
 MM = 72 / 25.4
 FONT = "japan"
@@ -41,12 +45,13 @@ DATE_FORMATS = {
 
 
 def format_date(d: _dt.date, fmt: str) -> str:
+    era, short, year = field_rules._wareki(d)       # 2019-04-30 までは平成
     if fmt == "yyyy/mm/dd":
         return f"{d.year}/{d.month:02d}/{d.day:02d}"
     if fmt == "reiwa":
-        return f"R{d.year - 2018}.{d.month}.{d.day}"
+        return f"{short}{year}.{d.month}.{d.day}"
     if fmt == "reiwa_kanji":
-        return f"令和{d.year - 2018}年{d.month}月{d.day}日"
+        return f"{era}{'元' if year == 1 else year}年{d.month}月{d.day}日"
     if fmt == "ymd_kanji":
         return f"{d.year}年{d.month}月{d.day}日"
     return f"{d.year}.{d.month:02d}.{d.day:02d}"
@@ -114,8 +119,66 @@ class Stamp:
 
 
 # ---------------------------------------------------------------- 描画
+MISSING = "〓"                      # どのフォントにも無い文字の代わり（活字の「ゲタ」）
+# 縦書きのとき 90 度回す文字（長音・波線・かっこなど）
+_ROTATE_IN_VERTICAL = set("ー―－—–〜～…‥（）()［］[]【】「」『』〈〉《》＝=")
+
+
+@functools.lru_cache(maxsize=4096)
+def _font_for(ch: str) -> str | None:
+    """文字を描くフォント。None は内蔵フォント、キーは PC のフォント（𠮷 など、内蔵フォントに無い字）、"" はどれにも無い。"""
+    if ch.isspace() or fonts._font(fonts.BUILTIN).has_glyph(ord(ch)) and ord(ch) <= 0xFFFF:
+        return None
+    for key, _label, _names in fonts._CANDIDATES:
+        try:
+            if fonts.font_path(key) and fonts._font(key).has_glyph(ord(ch)):
+                return key
+        except Exception:               # 読めないフォントは飛ばす
+            continue
+    return ""
+
+
+def _clean(text: str) -> str:
+    """字形の指定（異体字セレクタ）と制御文字を除く。内蔵フォントでは、混じると別の字になる。"""
+    return "".join(c for c in text if ord(c) >= 32 and not (0xFE00 <= ord(c) <= 0xFE0F or 0xE0100 <= ord(c) <= 0xE01EF))
+
+
+def missing_chars(lines) -> str:
+    """この PC のどのフォントにも無く、印影では 〓 になる文字。"""
+    return "".join(dict.fromkeys(c for ln in lines for c in _clean(ln) if _font_for(c) == ""))
+
+
+def _runs(s: str) -> list[tuple[str | None, str]]:
+    out: list[tuple[str | None, str]] = []
+    for ch in _clean(s):
+        key = _font_for(ch)
+        if key == "":
+            key, ch = None, MISSING
+        if out and out[-1][0] == key:
+            out[-1] = (key, out[-1][1] + ch)
+        else:
+            out.append((key, ch))
+    return out
+
+
+def _run_len(key: str | None, s: str, fs: float) -> float:
+    return fitz.get_text_length(s, fontname=FONT, fontsize=fs) if key is None else fonts._font(key).text_length(s, fontsize=fs)
+
+
 def _text_len(s: str, fs: float) -> float:
-    return fitz.get_text_length(s, fontname=FONT, fontsize=fs)
+    return sum(_run_len(key, part, fs) for key, part in _runs(s))
+
+
+def _put_text(page, point, text: str, fs: float, color, morph=None) -> None:
+    x, y = point
+    for key, part in _runs(text):
+        if key is None:
+            page.insert_text((x, y), part, fontsize=fs, fontname=FONT, color=color, morph=morph)
+        else:
+            name = "pc" + key.replace("-", "")
+            page.insert_font(fontname=name, fontbuffer=fonts._font_data(key))
+            page.insert_text((x, y), part, fontsize=fs, fontname=name, color=color, morph=morph)
+        x += _run_len(key, part, fs)
 
 
 def _fit_h(text: str, max_w: float, max_h: float) -> float:
@@ -129,12 +192,12 @@ def _fit_h(text: str, max_w: float, max_h: float) -> float:
 def _draw_h_center(page, text: str, cx: float, cy: float, fs: float, color):
     """横書きテキストを中心 (cx, cy) に描く。"""
     w = _text_len(text, fs)
-    page.insert_text((cx - w / 2, cy + fs * 0.36), text, fontsize=fs, fontname=FONT, color=color)
+    _put_text(page, (cx - w / 2, cy + fs * 0.36), text, fs, color)
 
 
 def _draw_vertical_columns(page, lines: list[str], box: fitz.Rect, color, scale: float):
     """縦書き。行は右から左へ列として並べる（角印の慣例）。"""
-    lines = [l for l in lines if l] or [" "]
+    lines = [l for l in map(_clean, lines) if l] or [" "]
     ncol = len(lines)
     nmax = max(len(l) for l in lines)
     fs = min(box.height / nmax, box.width / ncol) * 0.92 * scale
@@ -145,8 +208,8 @@ def _draw_vertical_columns(page, lines: list[str], box: fitz.Rect, color, scale:
         y0 = box.y0 + (box.height - total_h) / 2
         for k, ch in enumerate(text):
             w = _text_len(ch, fs)
-            page.insert_text((x_center - w / 2, y0 + fs * k + fs * 0.86), ch,
-                             fontsize=fs, fontname=FONT, color=color)
+            morph = (fitz.Point(x_center, y0 + fs * (k + 0.5)), fitz.Matrix(-90)) if ch in _ROTATE_IN_VERTICAL else None
+            _put_text(page, (x_center - w / 2, y0 + fs * k + fs * 0.86), ch, fs, color, morph)
 
 
 def _draw_shape(stamp: Stamp, page: fitz.Page, date: _dt.date):
@@ -208,7 +271,7 @@ def _draw_shape(stamp: Stamp, page: fitz.Page, date: _dt.date):
         for i, text in enumerate(lines):
             fs = _fit_h(text, w - pad_x * 2, row_h * 0.75) * stamp.font_scale
             cy = bw + row_h * (i + 0.5)
-            page.insert_text((pad_x, cy + fs * 0.36), text, fontsize=fs, fontname=FONT, color=color)
+            _put_text(page, (pad_x, cy + fs * 0.36), text, fs, color)
     sh.commit()
 
 
@@ -392,10 +455,11 @@ class StampLibrary:
         self._synced_pin = self.pin_record
         self._stat = self._file_stat()
 
-    def _set_aside(self) -> None:
+    def _set_aside(self, path: str | None = None) -> None:
         """読めない印影ファイルを別名で取り置く（消さない。Windows のパスワードの再設定などで、あとから戻せる場合があるため）。"""
-        broken = f"{self.path}.broken-{_dt.datetime.now():%Y%m%d%H%M%S}"
-        os.replace(self.path, broken)
+        path = path or self.path
+        broken = f"{path}.broken-{_dt.datetime.now():%Y%m%d%H%M%S}"
+        os.replace(path, broken)
         self.broken_file = broken
 
     def load(self) -> None:
@@ -404,6 +468,7 @@ class StampLibrary:
             try:
                 self.stamps, self.pin_record = self._read()
                 self._mark_synced()
+                self._remove_old_plain()
                 return
             except _CannotOpen:
                 self.broken_file, self.unreadable = self.path, True
@@ -415,8 +480,20 @@ class StampLibrary:
                 self.save()
                 return
         elif (legacy := self._legacy_path()) is not None:
-            with open(legacy, encoding="utf-8") as f:
-                data = json.load(f)
+            try:
+                with open(legacy, encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict) or not isinstance(data.get("stamps"), list):
+                    raise ValueError("印鑑データの形が正しくありません。")
+            except OSError:
+                self.broken_file, self.unreadable = legacy, True
+                self.stamps = default_stamps()
+                return
+            except ValueError:
+                self._set_aside(legacy)
+                self.stamps = default_stamps()
+                self.save()
+                return
         else:
             self.stamps = default_stamps()
             self.save()
@@ -432,21 +509,36 @@ class StampLibrary:
                 pass
             self.migrated_from = legacy
 
+    def _remove_old_plain(self) -> None:
+        """移行のときに消せなかった平文のファイルを、次の起動で消す。移行のあとに旧版のアプリが書いたもの（新しいもの）は残す。"""
+        legacy = self._legacy_path()
+        try:
+            if legacy and os.path.getmtime(legacy) <= os.path.getmtime(self.path):
+                os.remove(legacy)
+        except OSError:
+            pass
+
     def _payload(self, stamps: list[Stamp] | None = None, with_pin: bool = True) -> dict:
         data = {"version": 2, "stamps": [s.to_dict() for s in (stamps if stamps is not None else self.stamps)]}
         if with_pin and self.pin_record:
             data["pin"] = self.pin_record
         return data
 
-    def _merge_other_window(self) -> None:
+    def reload_if_changed(self) -> bool:
+        """別のウィンドウで印鑑や PIN が変えられていたら取り込む。押印・書き出し・PIN の確認の前に呼ぶ。"""
+        return not self.unreadable and self._merge_other_window()
+
+    def _merge_other_window(self) -> bool:
         """別のウィンドウ（もう 1 つ起動したアプリ）が先に保存していたら、その変更を取り込む。
-        取り込まずに保存すると、向こうで足した印鑑が消える。両方で変えたものは、今保存する側を優先する。"""
-        if self._stat is None or self._file_stat() in (None, self._stat):
-            return
+        取り込まずに保存すると、向こうで足した印鑑が消える。両方で変えたものは、今保存する側を優先する
+        （PIN だけは、向こうで変えられていたら向こうを優先する。古いウィンドウから上書きして外せないように）。"""
+        stat = self._file_stat()
+        if self._stat is None or stat in (None, self._stat):
+            return False
         try:
             theirs, their_pin = self._read()
         except Exception:
-            return
+            return False
         base = self._synced
         disk = {s.id: s for s in theirs}
         merged = []
@@ -458,8 +550,10 @@ class StampLibrary:
         mine = {s.id for s in self.stamps}
         merged += [s for s in theirs if s.id not in mine and s.id not in base]      # 向こうで足した
         self.stamps = merged
-        if self.pin_record == self._synced_pin:
+        if self.pin_record == self._synced_pin or their_pin != self._synced_pin:
             self.pin_record = their_pin
+        self._synced, self._synced_pin, self._stat = {s.id: s.to_dict() for s in theirs}, their_pin, stat
+        return True
 
     def save(self) -> None:
         import secure_store

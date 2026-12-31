@@ -142,13 +142,26 @@ class SigningIdentity:
 
 
 # ---------------------------------------------------------------- 署名
+def _has_value(doc: fitz.Document, xref: int) -> bool:
+    """署名フィールドに署名（/V）が入っているか。値が親のフィールドにあることもある。"""
+    for _ in range(32):
+        if doc.xref_get_key(xref, "V")[0] != "null":
+            return True
+        kind, parent = doc.xref_get_key(xref, "Parent")
+        if kind != "xref":
+            return False
+        xref = int(parent.split()[0])
+    return False
+
+
 def strip_signatures(doc: fitz.Document) -> int:
-    """署名フィールド（ウィジェット）を取り除く。書き直した PDF では古い署名は必ず壊れるので、付け直す前に消す。
+    """署名済みの署名フィールド（ウィジェット）を取り除く。まだ誰も署名していない空の署名欄は、これから署名する人の
+    ためのものなので残す。書き直した PDF では古い署名は必ず壊れるので、付け直す前に消す。
     作成者の署名（変更を禁止する印。カタログの /Perms）も外す。残っていると、新しい署名を付けられない。"""
     n = 0
     for page in doc:
         for w in list(page.widgets()):
-            if w.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE:
+            if w.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE and _has_value(doc, w.xref):
                 page.delete_widget(w)
                 n += 1
     catalog = doc.pdf_catalog()
@@ -157,13 +170,14 @@ def strip_signatures(doc: fitz.Document) -> int:
     return n
 
 
-def _appearance_pdf(png: bytes, width: float, height: float) -> str:
-    """印影 PNG を 1 ページの PDF にして、見える署名の外観に使う（一時ファイル）。"""
+def _blank_pdf(width: float, height: float) -> str:
+    """何も描いていない 1 ページの PDF（一時ファイル）。見える署名の外観に使う。
+    印影はページの中身として既に押してある。ここにも印影を描くと、少し縮んだ印影がもう 1 つ重なって見える。"""
     fd, path = tempfile.mkstemp(prefix="pdfpe_sig_", suffix=".pdf")
     os.close(fd)
     d = fitz.open()
     page = d.new_page(width=max(width, 1), height=max(height, 1))
-    page.insert_image(page.rect, stream=png, keep_proportion=True)
+    page.insert_text((0, 0), " ")               # 中身のストリームが無いと、pyHanko が外観として読めない
     d.save(path)
     d.close()
     return path
@@ -174,10 +188,11 @@ def sign_pdf_bytes(pdf: bytes, identity: SigningIdentity, reason: str = "", pass
     """pdf に署名を付けて返す。
 
     password があれば pyHanko 側で AES-256 で暗号化してから署名する（PyMuPDF の暗号化は pyHanko が読めないため、
-    渡す pdf は平文であること）。visible = {"page": ページ番号, "box": PDF 座標 (x0, y0, x1, y1), "png": 印影 PNG}
-    なら、その位置に印影の外観を持つ見える署名にする。
+    渡す pdf は平文であること）。visible = {"page": ページ番号, "box": PDF 座標 (x0, y0, x1, y1)} なら、
+    その位置（押してある印影の上）に署名欄を置く。印影をクリックすると署名を確かめられる。見た目は変えない。
     """
     from pyhanko import stamp
+    from pyhanko.pdf_utils import layout
     from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
     from pyhanko.pdf_utils.reader import PdfFileReader
     from pyhanko.pdf_utils.writer import copy_into_new_writer
@@ -204,8 +219,11 @@ def sign_pdf_bytes(pdf: bytes, identity: SigningIdentity, reason: str = "", pass
     try:
         if visible:
             x0, y0, x1, y1 = visible["box"]
-            tmp_path = _appearance_pdf(visible["png"], x1 - x0, y1 - y0)
-            stamp_style = stamp.StaticStampStyle.from_pdf_file(tmp_path, border_width=0)
+            tmp_path = _blank_pdf(x1 - x0, y1 - y0)
+            # 余白の既定値（5pt）のままだと、小さい印鑑では「余白が大きすぎる」となって署名できない
+            fit = layout.SimpleBoxLayoutRule(x_align=layout.AxisAlignment.ALIGN_MID, y_align=layout.AxisAlignment.ALIGN_MID,
+                                             margins=layout.Margins(0, 0, 0, 0))
+            stamp_style = stamp.StaticStampStyle.from_pdf_file(tmp_path, border_width=0, background_layout=fit)
             fields.append_signature_field(writer, fields.SigFieldSpec(sig_field_name=field_name, on_page=int(visible["page"]),
                                                                       box=(x0, y0, x1, y1)))
         meta = signers.PdfSignatureMetadata(field_name=field_name, reason=reason or None, name=name or None,
@@ -252,9 +270,12 @@ def verify_pdf(path_or_bytes, identity: SigningIdentity | None = None, password:
     out: list[SignatureStatus] = []
     try:
         reader = PdfFileReader(stream, strict=False)
-        if password:
-            reader.decrypt(password)
-        for emb in reader.embedded_signatures:
+        if reader.encrypted:                    # 開くパスワードが無く、印刷などの制限だけが付いた PDF も暗号化されている
+            reader.decrypt(password or "")
+        regular = list(reader.embedded_regular_signatures)
+        if not regular and reader.embedded_timestamp_signatures:
+            out.append(SignatureStatus("", "タイムスタンプ", "", "", "", True, False, False, error="タイムスタンプだけの PDF です"))
+        for emb in regular:
             sig = emb.sig_object
             name = org = ""
             signed_at = str(sig.get("/M", "") or "")
@@ -266,7 +287,8 @@ def verify_pdf(path_or_bytes, identity: SigningIdentity | None = None, password:
                 org = str(subj.get("organization_name", ""))
                 if st.signer_reported_dt:
                     signed_at = st.signer_reported_dt.astimezone().isoformat(timespec="seconds")
-                modified = (st.modification_level not in (ModificationLevel.NONE, ModificationLevel.FORM_FILLING)
+                # LTA_UPDATES は、長期保存のための検証情報やタイムスタンプの追加（内容は変わらない）
+                modified = (st.modification_level not in (ModificationLevel.NONE, ModificationLevel.LTA_UPDATES, ModificationLevel.FORM_FILLING)
                             or not st.docmdp_ok)
                 out.append(SignatureStatus(emb.field_name, name, org, signed_at, reason, bool(st.intact), bool(modified),
                                            bool(st.trusted)))

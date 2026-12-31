@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import ctypes
 import datetime as _dt
 import getpass
@@ -170,6 +171,34 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
+@contextlib.contextmanager
+def _locked(path: str):
+    """ほかのプロセスと同時に書かないための鍵。鍵を取れなくても、書き込みそのものは続ける。"""
+    f = None
+    try:
+        f = open(path, "a+b")
+        if sys.platform == "win32":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if f is not None:
+            try:
+                if sys.platform == "win32":
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            f.close()
+
+
 class AuditLog:
     """追記専用の記録。各行は {"ts", "user", "event", ..., "prev"}。prev は直前の行（改行を除く）の SHA-256。"""
 
@@ -191,11 +220,23 @@ class AuditLog:
     def append(self, event: str, **data) -> dict:
         rec = {"ts": _dt.datetime.now().astimezone().isoformat(timespec="seconds"), "user": user_name(), "event": event}
         rec.update(data)
-        rec["prev"] = self._last_hash()
-        line = json.dumps(rec, ensure_ascii=False)
-        with open(self.path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        with _locked(self.path + ".lock"):      # 2 つのウィンドウが同時に書くと、つながりが切れて「書き換え」に見える
+            rec["prev"] = self._last_hash()
+            line = json.dumps(rec, ensure_ascii=False)
+            with open(self.path, "ab") as f:
+                f.write((b"" if self._ends_with_newline() else b"\n") + line.encode("utf-8", "replace") + b"\n")
         return rec
+
+    def _ends_with_newline(self) -> bool:
+        """停電などで最後の行が途中で切れていると改行が無い。そのまま続けて書くと、新しい記録まで読めなくなる。"""
+        try:
+            with open(self.path, "rb") as f:
+                if f.seek(0, os.SEEK_END) == 0:
+                    return True
+                f.seek(-1, os.SEEK_END)
+                return f.read(1) == b"\n"
+        except FileNotFoundError:
+            return True
 
     def read(self) -> list[dict]:
         if not os.path.exists(self.path):

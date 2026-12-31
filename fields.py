@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 
@@ -77,7 +78,7 @@ class Rule:
         fmt = self.fmt if self.fmt in DATE_FORMATS else DEFAULT_DATE_FORMAT
         try:
             offset = int(self.offset)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             offset = 0
         history: list[str] = []
         for h in (self.history if isinstance(self.history, (list, tuple)) else []):
@@ -145,6 +146,8 @@ class RuleBook:
         self.path = path
         self.rules: list[Rule] = default_rules()
         self._stat: tuple | None = None
+        self.unreadable = False         # ファイルを開けなかった（中身は無事かもしれないので、上書きしない）
+        self.broken_file: str | None = None
         if path:
             self.load()
 
@@ -157,31 +160,57 @@ class RuleBook:
 
     def reload_if_changed(self) -> bool:
         """別のウィンドウでルールが保存されていたら読み直す（古い一覧のまま保存すると、向こうで足したルールが消える）。"""
-        if not self.path or self._file_stat() in (None, self._stat):
+        if not self.path or (not self.unreadable and self._file_stat() in (None, self._stat)):
             return False
         self.load()
         return True
 
     def load(self) -> None:
-        """設定ファイルを読む。無い・壊れている・中身の形が違うときは、最初のルールのままにする
-        （起動のたびに読むので、ここで例外を外へ出すとアプリが起動できなくなる）。"""
+        """設定ファイルを読む。無い・壊れているときは、最初のルールのままにする
+        （起動のたびに読むので、ここで例外を外へ出すとアプリが起動できなくなる）。壊れたファイルは別名で取り置き、
+        壊れた項目はそれだけを飛ばす（まとめて捨てると、次に保存したとき利用者のルールが全部消える）。"""
         self._stat = self._file_stat()
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                data = json.load(f)
-            items = data.get("rules") if isinstance(data, dict) else None
-            if not isinstance(items, list):
+        self.unreadable = False
+        for wait in (0.1, 0.3, 0.6, None):          # ウイルス対策ソフトなどが、短い間だけ掴んでいることがある
+            try:
+                with open(self.path, "rb") as f:
+                    raw = f.read()
+                break
+            except FileNotFoundError:
                 return
-            rules = [Rule(**{k: v for k, v in item.items() if k in Rule.__dataclass_fields__}).normalized()
-                     for item in items if isinstance(item, dict) and item.get("id")]
-            if rules:
-                self.rules = rules
+            except OSError:
+                if wait is None:
+                    self.unreadable = True
+                    return
+                time.sleep(wait)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            items = data["rules"]
+            if not isinstance(items, list):
+                raise ValueError("rules")
         except Exception:
-            pass
+            self.broken_file = f"{self.path}.broken-{_dt.datetime.now():%Y%m%d%H%M%S}"
+            try:
+                os.replace(self.path, self.broken_file)
+            except OSError:
+                self.unreadable = True
+            return
+        rules = []
+        for item in items:
+            try:
+                if item.get("id"):
+                    known = {k: v for k, v in item.items() if k in Rule.__dataclass_fields__}
+                    rules.append(Rule(**{"name": "", **known}).normalized())
+            except Exception:
+                continue
+        if rules:
+            self.rules = rules
 
     def save(self) -> None:
         if not self.path:
             return
+        if self.unreadable:
+            raise OSError("ルールのファイルを開けないため、変更を保存できません。アプリを起動し直してください。")
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:

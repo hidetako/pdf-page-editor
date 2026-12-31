@@ -144,12 +144,20 @@ def test_signing():
     png = render_png(default_stamps()[2], dpi=300)
     box = signing.display_box_to_pdf(page, fitz.Rect(500, 100, 560, 160))
     rotated = d.tobytes(garbage=3)
-    signed = signing.sign_pdf_bytes(rotated, ident, reason="押印: 角印", visible={"page": 0, "box": box, "png": png}, name="安藤 秀隆")
+    signed = signing.sign_pdf_bytes(rotated, ident, reason="押印: 角印", visible={"page": 0, "box": box}, name="安藤 秀隆")
     st = signing.verify_pdf(signed, ident)
     assert len(st) == 1 and st[0].ok and st[0].trusted and st[0].signer == "安藤 秀隆" and st[0].organization == "安藤病院"
     assert st[0].reason == "押印: 角印" and st[0].signed_at and "有効" in st[0].summary()
-    cx, cy = red_center(signed)
-    assert abs(cx - 530) < 8 and abs(cy - 130) < 8, (cx, cy)
+    # 署名欄は押した場所に置く。見た目は変えない（印影はページに押してあるので、ここで描くと二重に見える）
+    def field_box(data):
+        d_ = fitz.open(stream=data, filetype="pdf"); p_ = d_[0]
+        return (next(iter(p_.widgets())).rect * p_.rotation_matrix).normalize()
+
+    def pixels(data):
+        px = fitz.open(stream=data, filetype="pdf")[0].get_pixmap(dpi=100)
+        return px.samples
+    assert all(abs(a - b) < 0.5 for a, b in zip(field_box(signed), (500, 100, 560, 160))), field_box(signed)
+    assert pixels(signed) == pixels(rotated)
 
     # 切り抜き（CropBox）のあるページでも、見える署名は押した場所に出る
     for rot in (0, 90, 180, 270):
@@ -158,9 +166,9 @@ def test_signing():
         d.xref_set_key(d[0].xref, "Rotate", str(rot))
         d = fitz.open(stream=d.tobytes(), filetype="pdf")
         box = signing.display_box_to_pdf(d[0], fitz.Rect(300, 300, 360, 360))
-        cropped = signing.sign_pdf_bytes(d.tobytes(garbage=3), ident, visible={"page": 0, "box": box, "png": png})
-        cx, cy = red_center(cropped)
-        assert abs(cx - 330) < 8 and abs(cy - 330) < 8, (rot, cx, cy)
+        cropped = signing.sign_pdf_bytes(d.tobytes(garbage=3), ident, visible={"page": 0, "box": box})
+        assert all(abs(a - b) < 0.5 for a, b in zip(field_box(cropped), (300, 300, 360, 360))), (rot, field_box(cropped))
+        assert pixels(cropped) == pixels(d.tobytes(garbage=3))
 
     # 別の証明書: 無傷だが「別の証明書」
     other = signing.SigningIdentity(os.path.join(_TMP, "other"))

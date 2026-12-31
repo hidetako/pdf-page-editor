@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul
 REM PDF Page Editor を単一 exe にビルドし、Inno Setup があればインストーラーも作る（Windows 用）
 REM 事前に Python 3.10 以上をインストールしておくこと。Inno Setup 6 は任意: https://jrsoftware.org/isdl.php
 cd /d %~dp0

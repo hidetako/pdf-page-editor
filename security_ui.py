@@ -28,8 +28,10 @@ def ask_pin(parent, purpose: str, wrong: bool = False) -> str | None:
 class PinSetupDialog(QDialog):
     """PIN の新規設定・変更。設定済みなら今の PIN も求める。"""
 
-    def __init__(self, parent, has_pin: bool, verify=None):
+    def __init__(self, parent, has_pin: bool, verify=None, on_fail=None):
         super().__init__(parent)
+        self.on_fail = on_fail          # 今の PIN を間違えたときに呼ぶ（記録用）
+        self._fails = 0
         self.setWindowTitle("PIN の設定" if not has_pin else "PIN の変更")
         self.verify = verify
         self.has_pin = has_pin
@@ -51,6 +53,13 @@ class PinSetupDialog(QDialog):
 
     def _accept(self):
         if self.has_pin and self.verify is not None and not self.verify(self.ed_cur.text()):
+            self._fails += 1
+            if self.on_fail is not None:
+                self.on_fail()
+            if self._fails >= 3:
+                QMessageBox.warning(self, "PIN", "PIN を 3 回間違えました。操作を取りやめます（記録に残ります）。")
+                self.reject()
+                return
             QMessageBox.warning(self, "PIN", "今の PIN が違います。")
             return
         new = self.ed_new.text()
@@ -139,7 +148,7 @@ class SecurityDialog(QDialog):
         form = QFormLayout(box)
         ok, bad = audit.verify() if audit is not None else (True, None)
         n = len(audit.read()) if audit is not None else 0
-        state = f"{n} 件。" + ("無傷です" if ok else f"{bad} 行目から整合しません（書き換えか削除の跡）")
+        state = f"{n} 件。" + ("つながりに矛盾はありません" if ok else f"{bad} 行目から整合しません（書き換えか削除の跡）")
         self.lbl_log = QLabel(state)
         form.addRow("押印の記録", self.lbl_log)
         self.btn_log = QPushButton("記録を見る...")
@@ -165,9 +174,19 @@ class SecurityDialog(QDialog):
             self.lbl_pin.setText("未設定" + ("（PIN を求める印鑑があります。設定してください）" if n else ""))
         self.btn_pin_clear.setEnabled(self.lib.has_pin)
 
+    def _failed(self, purpose: str):
+        if self.audit is not None:
+            self.audit.append("pin_failed", purpose=purpose)
+
     def _set_pin(self):
-        dlg = PinSetupDialog(self, self.lib.has_pin, verify=self.lib.verify_pin)
+        self.lib.reload_if_changed()            # 別のウィンドウで PIN が設定・変更されているかもしれない
+        had = self.lib.has_pin
+        dlg = PinSetupDialog(self, had, verify=self.lib.verify_pin, on_fail=lambda: self._failed("PIN の変更"))
         if dlg.exec() == QDialog.Accepted:
+            if self.lib.reload_if_changed() and self.lib.has_pin and (not had or not self.lib.verify_pin(dlg.ed_cur.text())):
+                QMessageBox.warning(self, "PIN", "別のウィンドウで PIN が変えられました。もう一度やり直してください。")
+                self._refresh_pin_state()
+                return
             self.lib.set_pin(dlg.pin())
             self.pin_changed = "set"
             if self.audit is not None:
@@ -175,11 +194,16 @@ class SecurityDialog(QDialog):
             self._refresh_pin_state()
 
     def _clear_pin(self):
-        pin = ask_pin(self, "PIN の解除")
-        if pin is None:
-            return
-        if not self.lib.verify_pin(pin):
-            QMessageBox.warning(self, "PIN", "PIN が違います。")
+        self.lib.reload_if_changed()
+        for attempt in range(3):
+            pin = ask_pin(self, "PIN の解除", wrong=attempt > 0)
+            if pin is None:
+                return
+            if self.lib.verify_pin(pin):
+                break
+            self._failed("PIN の解除")
+        else:
+            QMessageBox.warning(self, "PIN", "PIN を 3 回間違えました。操作を取りやめます（記録に残ります）。")
             return
         if self.lib.pin_stamps():
             if QMessageBox.question(self, "PIN の解除", "PIN を求める印鑑がありますが、解除しますか？（その印鑑は PIN なしで押せるようになります）") != QMessageBox.Yes:
@@ -220,7 +244,7 @@ class AuditLogDialog(QDialog):
         root = QVBoxLayout(self)
         records = audit.read() if audit is not None else []
         ok, bad = audit.verify() if audit is not None else (True, None)
-        head = QLabel(f"{len(records)} 件。" + ("記録は無傷です（各行が直前の行のハッシュを持ち、削除・書き換えがあれば分かります）"
+        head = QLabel(f"{len(records)} 件。" + ("記録のつながりに矛盾はありません（途中の行の書き換え・削除があれば分かります。末尾の行やファイルごと消された場合は分かりません）"
                                               if ok else f"{bad} 行目から整合しません。記録が書き換えられたか、一部が削除されています"))
         head.setWordWrap(True)
         root.addWidget(head)
@@ -257,8 +281,10 @@ class AuditLogDialog(QDialog):
             detail = rec.get("stamp", "")
             if rec.get("pin"):
                 detail += "（PIN 確認済み）"
+            if rec.get("detail"):
+                detail += f"（{rec['detail']}）"
         elif ev == "save":
-            detail = ("電子署名あり" if rec.get("signed") else "署名なし")
+            detail = (f"{rec['detail']}: " if rec.get("detail") else "") + ("電子署名あり" if rec.get("signed") else "署名なし")
             if rec.get("stamps"):
                 detail += f"、この回の押印 {rec['stamps']} 件"
             if rec.get("sha256"):

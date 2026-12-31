@@ -72,7 +72,8 @@ Root: HKA; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; Val
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 ; アプリ内の自動アップデートからサイレント実行されたとき (/SILENT /LAUNCH=1) は、完了後にアプリを起動し直す
-Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WantsLaunch
+; runasoriginaluser: 全ユーザー向けの更新で管理者に切り替わっていても、アプリは元のログインユーザーで起動する（印鑑や設定が別の人のものにならないように）
+Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: WantsLaunch
 
 [Code]
 function SetEnvironmentVariable(lpName: String; lpValue: String): BOOL;

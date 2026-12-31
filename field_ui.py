@@ -7,7 +7,7 @@ import html
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
+                               QListWidget, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 import fields
 
@@ -220,7 +220,11 @@ class RulesDialog(QDialog):
     def accept(self):
         self._store()
         self.book.set_rules(self.rules)            # 全部消されたときは、最初のルールに戻る
-        self.book.save()
+        try:
+            self.book.save()
+        except OSError as e:
+            QMessageBox.warning(self, "差し替え枠のルール", f"ルールを保存できませんでした。\n{e}")
+            return
         super().accept()
 
 

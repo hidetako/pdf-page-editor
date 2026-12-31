@@ -268,7 +268,7 @@ class PdfModel:
         self.modified = True
         return count
 
-    def extract(self, indices: Sequence[int], out_path: str) -> None:
+    def extract(self, indices: Sequence[int], out_path: str, signer=None) -> None:
         """選択ページだけを新しい PDF として書き出す（元文書は変更しない）。パスワード付きの文書なら、同じパスワードを掛ける。"""
         doc = self._require()
         idx = sorted({i for i in indices if 0 <= i < doc.page_count})
@@ -280,7 +280,7 @@ class PdfModel:
         links.carry_links(doc, out, {i: k for k, i in enumerate(idx)})      # 1 ページずつ写すと、文書内のリンクが消えるため
         import signing
         signing.strip_signatures(out)       # 一部のページだけになった時点で、元の署名は成り立たない
-        _atomic_write(out_path, self._to_bytes(out))
+        _atomic_write(out_path, signer(self._to_bytes(out, encrypt=False)) if signer is not None else self._to_bytes(out))
         out.close()
 
     def stamp(self, index: int, png: bytes, center: tuple[float, float],
@@ -712,6 +712,14 @@ class PdfModel:
             self.modified = True
         return len(todo)
 
+    def drop_empty_fields(self) -> int:
+        """空のままの差し替え枠を消す（枠の線や背景の色も残さない）。差し替え印刷の複製に使う。"""
+        todo = [f for f in self.fields() if not f["text"].strip()]
+        for f in todo:
+            page = self.doc[f["index"]]
+            page.delete_annot(self._find_annot(page, f["xref"]))
+        return len(todo)
+
     def release_fields(self) -> int:
         """差し替え枠を、ふつうの文字の書き込みにする。内容を入れて保存した控えを後日開いたとき、日付や送付元が
         その日の内容に変わってしまわないようにする。"""
@@ -1070,6 +1078,13 @@ def _clean_spec(spec: dict) -> dict:
     out["bw"] = num(spec.get("bw"), 1.0, 0.25, 100.0)
     out["color"] = col(spec.get("color")) or [0.0, 0.0, 0.0]
     out["fill"], out["bc"] = col(spec.get("fill")), col(spec.get("bc"))
+    if "field" in out:
+        f = spec["field"]
+        if isinstance(f, dict):         # 差し替え枠のルールの写し。番号は、枠と入力欄を結び付ける鍵なので必ず文字列にする
+            out["field"] = {**f, "id": str(f.get("id") or f"noid:{f.get('name')}"), "name": str(f.get("name") or "枠"),
+                            "offset": int(num(f.get("offset"), 0, -3660, 3660))}
+        else:
+            del out["field"]
     return out
 
 

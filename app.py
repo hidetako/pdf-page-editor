@@ -4,6 +4,7 @@ PySide6 + PyMuPDF。Windows では build_windows.bat で単一 exe にできる�
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import html
 import os
@@ -431,6 +432,16 @@ class PageView(QLabel):
             p.end()
 
 
+def same_path(a: str, b: str) -> bool:
+    """同じファイルを指すか（Windows では大文字・小文字を区別しない）。"""
+    try:
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
 class _UpdateCheckThread(QObject):
     """最新版の確認を裏で行う。QThread は動いている最中に捨てると、アプリごと異常終了する（ネットワークが遅い PC で、
     起動してすぐ閉じたときに起きる）ので、終了を待たせない Python のデーモンスレッドを使う。"""
@@ -515,7 +526,9 @@ class MainWindow(QMainWindow):
         self.identity = signing.SigningIdentity(config_dir())
         self.audit: secure_store.AuditLog | None = None
         self._pin_ok_until = 0.0
-        self._session_stamps: list[dict] = []
+        self._pin_ok_for = None                     # その PIN（別のウィンドウで変えられたら、確認済みの扱いをやめる）
+        self._session_stamps: list[dict] = []       # この回（前の保存より後）に押した印影
+        self._stamp_records: dict[int, dict] = {}   # この PDF を開いてから押した印影（番号 → 記録）。保存しても消さない
         self.sig_status: list[signing.SignatureStatus] = []
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon())
@@ -525,6 +538,7 @@ class MainWindow(QMainWindow):
         self._update_actions()
         self._restore_layout()
         self._update_thread = None
+        self._update_manual = False
         if self.auto_update_enabled():
             QTimer.singleShot(1500, lambda: self.check_for_update(manual=False))   # 起動直後は画面を優先
         # 起動時は印鑑パネルを閉じておく（押印モードに入ると自動で開く。メニュー「印鑑 > 印鑑パネルを表示」でも開ける）
@@ -943,11 +957,18 @@ class MainWindow(QMainWindow):
 
     def check_for_update(self, manual: bool = False, fetch=None):
         """バックグラウンドで最新版を調べる。manual=True ならメニューからの実行で、結果を必ず知らせる。"""
+        if manual:
+            self._update_manual = True
+            self.statusBar().showMessage("更新を確認しています…", 5000)
         if self._update_thread is not None and self._update_thread.isRunning():
-            return
+            return                      # 起動時の確認がまだ続いている。その結果を（manual なら必ず）知らせる
         self._update_thread = _UpdateCheckThread(__version__, fetch, self)
-        self._update_thread.done.connect(lambda info, err: self._on_update_checked(info, err, manual))
+        self._update_thread.done.connect(self._on_update_done)
         self._update_thread.start()
+
+    def _on_update_done(self, info, err: str):
+        manual, self._update_manual = self._update_manual, False
+        self._on_update_checked(info, err, manual)
 
     def _on_update_checked(self, info, err: str, manual: bool):
         if err:
@@ -1082,6 +1103,7 @@ class MainWindow(QMainWindow):
         self._drag = None
         self.sel_annot = None               # 前の PDF で選んでいた書き込みを引き継がない（Delete で別のものが消えないように）
         self._session_stamps = []
+        self._stamp_records = {}
         self.rules.reload_if_changed()
         self._fill_rule_combo()
         updated = self._refresh_fields(redraw=False)       # 日付の枠を今日の日付に（開いただけでは「変更あり」にしない）
@@ -1165,21 +1187,48 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"署名用の証明書を作りました（{info.get('name', '')}）。名前はセキュリティ設定で変えられます", 6000)
         return True
 
-    def _signer_fn(self):
-        """model.save に渡す署名関数。この回に押した印影が残っていれば、その位置に見える署名を付ける。"""
+    def _signer_fn(self, reason: str = "保存", mark_stamp: bool = True):
+        """保存に渡す署名関数（署名しない設定なら None）。この回に押した印影が残っていれば、その位置に署名欄を置く。"""
         if not self._sec()["sign_on_save"] or not self._ensure_identity():
             return None
         visible = None
-        reason = "保存"
-        live = self._live_stamps()
+        live = self._live_stamps() if mark_stamp else []
         if live:
             rec, idx, rect = live[-1]
-            visible = {"page": idx, "box": signing.display_box_to_pdf(self.model.doc[idx], rect), "png": rec["png"]}
+            visible = {"page": idx, "box": signing.display_box_to_pdf(self.model.doc[idx], rect)}
             reason = f"押印: {rec['name']}"
         name = self.identity.info().get("name", "")
         password, permissions = self.model.password, self.model.permissions
         return lambda data: signing.sign_pdf_bytes(data, self.identity, reason=reason, password=password,
                                                    permissions=permissions if password else None, visible=visible, name=name)
+
+    def _write_signed(self, path: str, write, signer_args: dict | None = None, **log) -> bool:
+        """write(signer) で path に書き出し、記録に残す。署名できなければ、署名なしで書き出して知らせる。署名したかを返す。
+        書き出せなければ例外。"""
+        sign_error = None
+        try:
+            signer = self._signer_fn(**(signer_args or {}))
+        except Exception as e:              # 署名の準備でつまずいても、保存そのものは必ずできるようにする
+            signer, sign_error = None, e
+        signed = signer is not None
+        try:
+            write(signer)
+        except Exception as e:
+            if signer is None:
+                raise
+            # 署名に失敗しても保存は済ませる（作業を失わせない）。署名が無いことは知らせる
+            signed = False
+            write(None)
+            sign_error = e
+        if sign_error is not None:
+            QMessageBox.warning(self, APP_NAME, literal(f"電子署名を付けられなかったため、署名なしで保存しました。\n{sign_error}\n\n"
+                                                        "続くときは「セキュリティ」の「証明書を作り直す」を試してください。"))
+        try:
+            digest = secure_store.file_sha256(path)
+        except OSError:
+            digest = ""
+        self._log("save", file=path, sha256=digest, signed=signed, **log)
+        return signed
 
     def _live_stamps(self) -> list[tuple[dict, int, fitz.Rect]]:
         """この回に押して、今も残っている印影の (記録, 今のページ, 場所)。押した順。
@@ -1194,11 +1243,11 @@ class MainWindow(QMainWindow):
         return [(rec, *where[x]) for x, rec in latest.items() if x in where]
 
     def _confirm_lose_signature(self, path: str) -> bool:
-        """開いている PDF に他の人の有効な署名があり、それを上書きしようとしているなら、失われることを確かめる。
+        """開いている PDF に他の人の署名があり、それを上書きしようとしているなら、失われることを確かめる。
         このアプリが保存のたびに自動で付けた署名（別の PC のものも含む）は、付け直すものなので聞かない。"""
-        if not self.model.path or os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(self.model.path)):
+        if not self.model.path or not same_path(path, self.model.path):
             return True
-        others = [s for s in self.sig_status if s.ok and not s.trusted and not s.field_name.startswith(signing.FIELD_PREFIX)]
+        others = [s for s in self.sig_status if not s.trusted and not s.field_name.startswith(signing.FIELD_PREFIX)]
         if not others:
             return True
         names = "、".join(dict.fromkeys(s.signer or "名前なし" for s in others))
@@ -1210,34 +1259,11 @@ class MainWindow(QMainWindow):
     def _save_to(self, path: str) -> bool:
         if not self._confirm_lose_signature(path):
             return False
-        sign_error = None
         try:
-            signer = self._signer_fn()
-        except Exception as e:              # 署名の準備でつまずいても、保存そのものは必ずできるようにする
-            signer, sign_error = None, e
-        signed = signer is not None
-        try:
-            try:
-                self.model.save(path, signer=signer)
-            except Exception as e:
-                if signer is None:
-                    raise
-                # 署名に失敗しても保存は済ませる（作業を失わせない）。署名が無いことは知らせる
-                signed = False
-                self.model.save(path)
-                sign_error = e
+            signed = self._write_signed(path, lambda signer: self.model.save(path, signer=signer), stamps=len(self._live_stamps()))
         except Exception as e:
             self._error(e)
             return False
-        if sign_error is not None:
-            QMessageBox.warning(self, APP_NAME, f"電子署名を付けられなかったため、署名なしで保存しました。\n{sign_error}\n\n"
-                                "続くときは「セキュリティ」の「証明書を作り直す」を試してください。")
-        n_stamps = len(self._live_stamps())
-        try:
-            digest = secure_store.file_sha256(path)
-        except OSError:
-            digest = ""
-        self._log("save", file=path, sha256=digest, signed=signed, stamps=n_stamps)
         self._session_stamps = []
         self.statusBar().showMessage(f"保存しました: {path}" + ("（電子署名付き）" if signed else ""), 4000)
         self._update_actions()
@@ -1248,13 +1274,18 @@ class MainWindow(QMainWindow):
         """PDF の署名を調べてステータスバーに出す。"""
         try:
             self.sig_status = signing.verify_pdf(path, self.identity, password=self.model.password)
-        except Exception:
-            self.sig_status = []
+        except Exception as e:
+            # 調べられなかったのを「署名なし」と言わない（ほかの人の署名を、確認なしに上書きすることになる）
+            has_sig = self.model.doc is not None and self.model.doc.get_sigflags() > 0
+            self.sig_status = [signing.SignatureStatus("", "", "", "", "", False, False, False, error=type(e).__name__)] if has_sig else []
         if not self.sig_status:
             self.sig_label.setText("")
             return
         bad = [s for s in self.sig_status if not s.ok]
-        if bad:
+        if bad and all(s.error for s in bad):
+            self.sig_label.setText("署名: 確認できません")
+            self.sig_label.setStyleSheet("color:#8a6d00; font-weight:bold;")
+        elif bad:
             self.sig_label.setText("署名: 変更あり")
             self.sig_label.setStyleSheet("color:#b00020; font-weight:bold;")
         else:
@@ -1283,12 +1314,14 @@ class MainWindow(QMainWindow):
         return security_ui.ask_pin(self, purpose, wrong)
 
     def _ask_new_pin(self) -> str | None:
-        dlg = security_ui.PinSetupDialog(self, self.stamp_lib.has_pin, verify=self.stamp_lib.verify_pin)
+        dlg = security_ui.PinSetupDialog(self, self.stamp_lib.has_pin, verify=self.stamp_lib.verify_pin,
+                                         on_fail=lambda: self._log("pin_failed", purpose="PIN の変更"))
         return dlg.pin() if self._exec_dialog(dlg) == QDialog.Accepted else None
 
     def _pin_gate(self, purpose: str) -> bool:
         """PIN が要る操作の前に呼ぶ。有効時間内なら聞かない。3 回間違えるか、キャンセルで False。"""
         lib = self.stamp_lib
+        lib.reload_if_changed()
         if not lib.has_pin:
             # PIN を求める印鑑なのに PIN が無い（別 PC から取り込んだなど）→ その場で設定してもらう
             pin = self._ask_new_pin()
@@ -1296,9 +1329,9 @@ class MainWindow(QMainWindow):
                 return False
             lib.set_pin(pin)
             self._log("pin_set")
-            self._pin_ok_until = time.monotonic() + self._sec()["pin_timeout_min"] * 60
+            self._pin_ok_until, self._pin_ok_for = time.monotonic() + self._sec()["pin_timeout_min"] * 60, lib.pin_record
             return True
-        if time.monotonic() < self._pin_ok_until:
+        if time.monotonic() < self._pin_ok_until and self._pin_ok_for == lib.pin_record:
             return True
         wrong = False
         for _attempt in range(3):
@@ -1306,7 +1339,7 @@ class MainWindow(QMainWindow):
             if pin is None:
                 return False
             if lib.verify_pin(pin):
-                self._pin_ok_until = time.monotonic() + self._sec()["pin_timeout_min"] * 60
+                self._pin_ok_until, self._pin_ok_for = time.monotonic() + self._sec()["pin_timeout_min"] * 60, lib.pin_record
                 return True
             wrong = True
             self._log("pin_failed", purpose=purpose)
@@ -1314,6 +1347,7 @@ class MainWindow(QMainWindow):
         return False
 
     def security_dialog(self):
+        self.stamp_dock_widget.sync_library()
         dlg = security_ui.SecurityDialog(self, self.stamp_lib, self.identity, self._sec(), self.audit, secure_store.method())
         if self._exec_dialog(dlg) != QDialog.Accepted:
             self.stamp_dock_widget.refresh(self.stamp_dock_widget.current_stamp().id if self.stamp_dock_widget.current_stamp() else None)
@@ -1350,7 +1384,8 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            self.model.extract(sel, path)
+            self._write_signed(path, lambda signer: self.model.extract(sel, path, signer=signer),
+                               {"reason": "ページの抽出", "mark_stamp": False}, detail="ページの抽出")
         except Exception as e:
             self._error(e)
             return
@@ -1532,12 +1567,29 @@ class MainWindow(QMainWindow):
         self.refresh_thumbs(select=sel)
 
     def undo(self):
-        self.model.undo()
+        with self._log_stamp_changes():
+            self.model.undo()
         self.refresh_thumbs(select=[min(self.current, self.model.page_count - 1)] if self.model.page_count else [])
 
     def redo(self):
-        self.model.redo()
+        with self._log_stamp_changes():
+            self.model.redo()
         self.refresh_thumbs(select=[min(self.current, self.model.page_count - 1)] if self.model.page_count else [])
+
+    @contextlib.contextmanager
+    def _log_stamp_changes(self):
+        """「元に戻す」「やり直し」で、このアプリで押した印影が消えた・戻ったときも記録に残す。"""
+        def present() -> dict[int, int]:
+            if not self._stamp_records:
+                return {}
+            return {x: i for i in range(self.model.page_count) for x, _r in self.model.stamps_on_page(i) if x in self._stamp_records}
+        before = present()
+        yield
+        after = present()
+        for event, xrefs, pages, how in (("unstamp", before.keys() - after.keys(), before, "元に戻す・やり直し"),
+                                         ("stamp", after.keys() - before.keys(), after, "元に戻す・やり直しで復元")):
+            for x in sorted(xrefs):
+                self._log(event, stamp=self._stamp_records[x]["name"], file=self.model.path or "", page=pages[x] + 1, detail=how)
 
     # ------------------------------------------------------------ 電子印鑑
     def _toggle_stamp_mode(self, on: bool):
@@ -1849,7 +1901,8 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._error(e)
             return
-        self._session_stamps.append({"page": index, "xref": xref, "png": png, "name": stamp.name})
+        self._session_stamps.append({"xref": xref, "name": stamp.name})
+        self._stamp_records[xref] = self._session_stamps[-1]
         self._log("stamp", stamp=stamp.name, stamp_id=stamp.id, kind=stamp.kind, file=self.model.path or "",
                   page=index + 1, pos=[round(center[0], 1), round(center[1], 1)], size_mm=round(st["size_mm"], 1),
                   pin=bool(stamp.require_pin))
@@ -2597,7 +2650,10 @@ class MainWindow(QMainWindow):
             if rule.id in seen:
                 continue
             seen.add(rule.id)
-            rows.append((rule, fields.resolve(rule)))
+            value = fields.resolve(rule)
+            if rule.kind == "fixed" and not value and not fields.is_placeholder(f["text"], rule.name):
+                value = f["text"]           # この PC にまだ内容が無いときは、枠に見えている文字（別の PC で入れたもの）を使う
+            rows.append((rule, value))
         dlg = FillDialog(rows, self)
         action = self._exec_fill_dialog(dlg)
         if action not in ("print", "save"):
@@ -2611,6 +2667,7 @@ class MainWindow(QMainWindow):
         try:
             filled = self.model.snapshot()
             filled.set_field_texts(values, undo=False, mark_modified=False)
+            filled.drop_empty_fields()
         except Exception as e:
             self._error(e)
             return
@@ -2621,10 +2678,11 @@ class MainWindow(QMainWindow):
                 base = os.path.splitext(os.path.basename(self.model.path))[0] if self.model.path else "無題"
                 path = self._ask_save_path("内容を入れた PDF を保存", f"{base}_{datetime.date.today():%Y%m%d}.pdf")
                 if path:
-                    if self.model.path and os.path.abspath(path) == os.path.abspath(self.model.path):
+                    if self.model.path and same_path(path, self.model.path):
                         raise ValueError("開いている PDF（雛形）と同じ名前には保存できません。別の名前にしてください。")
                     filled.release_fields()         # 控えなので、後日開いても日付などが変わらないようにする
-                    filled.save(path)
+                    self._write_signed(path, lambda signer: filled.save(path, signer=signer),
+                                       {"reason": "差し替え印刷の控え", "mark_stamp": False}, detail="差し替え印刷の控え")
                     self.statusBar().showMessage(f"内容を入れた PDF を保存しました: {path}", 6000)
         except Exception as e:
             self._error(e)
@@ -2806,8 +2864,8 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._error(e)
             return
-        rec = next((r for r in reversed(self._session_stamps) if r["xref"] == xref), None)
-        self._log("unstamp", stamp=rec["name"] if rec else "", file=self.model.path or "", page=index + 1)
+        rec = self._stamp_records.get(xref)
+        self._log("unstamp", stamp=rec["name"] if rec else "（この PDF を開く前に押された印影）", file=self.model.path or "", page=index + 1)
         self._refresh_page(index)
         self.statusBar().showMessage(f"押印を取り消しました（ページ {index + 1}）。Ctrl+Z で戻せます", 5000)
 

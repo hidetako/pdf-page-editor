@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDateEdit, QD
                                QMessageBox, QPlainTextEdit, QPushButton, QSlider, QVBoxLayout,
                                QWidget, QLineEdit, QGridLayout, QGroupBox)
 
-from stamps import (DATE_FORMATS, KINDS, Stamp, StampLibrary, image_to_stamp_png, render_png)
+from stamps import (DATE_FORMATS, KINDS, Stamp, StampLibrary, image_to_stamp_png, missing_chars, render_png)
 
 
 def png_to_qpixmap(png: bytes) -> QPixmap:
@@ -283,6 +283,23 @@ class StampDock(QWidget):
         if self.list.currentRow() < 0 and self.list.count():
             self.list.setCurrentRow(0)
 
+    def sync_library(self) -> None:
+        """別のウィンドウで印鑑や PIN が変えられていたら取り込む（PDF を 2 つ開くと、アプリも 2 つ動く）。
+        取り込まないと、向こうで「PIN を求める」にした印鑑を、こちらでは PIN なしで押せてしまう。"""
+        it, size = self.list.currentItem(), self.sp_size.value()
+        if self.lib.reload_if_changed():
+            sid = it.data(Qt.UserRole) if it else None
+            self.refresh(sid)
+            cur = self.current_stamp()
+            if cur is not None and cur.id == sid:
+                self.sp_size.setValue(size)
+
+    def _warn_missing(self, s: Stamp) -> None:
+        lost = missing_chars(s.lines) if s.kind != "image" else ""
+        if lost:
+            QMessageBox.information(self, "印鑑", f"「{lost}」は、この PC のフォントに無いため印影では「〓」になります。\n"
+                                    "この字を使うときは、印影の画像を「画像から」で取り込んでください。")
+
     def current_stamp(self) -> Stamp | None:
         it = self.list.currentItem()
         if not it:
@@ -315,10 +332,11 @@ class StampDock(QWidget):
     def new_stamp(self):
         dlg = StampEditDialog(Stamp(), self)
         if dlg.exec() == QDialog.Accepted:
-            s = dlg.collect(); self._ensure_pin_for(s)
+            s = dlg.collect(); self._ensure_pin_for(s); self._warn_missing(s)
             self.lib.stamps.append(s); self.lib.save(); self.refresh(s.id)
 
     def edit_stamp(self):
+        self.sync_library()
         s = self.current_stamp()
         if not s:
             return
@@ -326,7 +344,7 @@ class StampDock(QWidget):
             return
         dlg = StampEditDialog(s, self)
         if dlg.exec() == QDialog.Accepted:
-            new = dlg.collect(); self._ensure_pin_for(new)
+            new = dlg.collect(); self._ensure_pin_for(new); self._warn_missing(new)
             if s.require_pin != new.require_pin:
                 self._log("stamp_edit", new, detail=("PIN を求める" if new.require_pin else "PIN を求めない"))
             i = next((k for k, t in enumerate(self.lib.stamps) if t.id == s.id), None)
@@ -337,6 +355,7 @@ class StampDock(QWidget):
             self.lib.save(); self.refresh(new.id)
 
     def dup_stamp(self):
+        self.sync_library()
         s = self.current_stamp()
         if not s:
             return
@@ -344,6 +363,7 @@ class StampDock(QWidget):
         new = Stamp.from_dict(d); self.lib.stamps.append(new); self.lib.save(); self.refresh(new.id)
 
     def del_stamp(self):
+        self.sync_library()
         s = self.current_stamp()
         if not s:
             return
@@ -362,6 +382,7 @@ class StampDock(QWidget):
             self.lib.stamps.append(s); self.lib.save(); self.refresh(s.id)
 
     def export_png(self):
+        self.sync_library()
         s = self.current_stamp()
         if not s:
             return
@@ -432,6 +453,7 @@ class StampDock(QWidget):
         QMessageBox.information(self, "インポート", msg)
 
     def export_json(self):
+        self.sync_library()
         if self.lib.pin_stamps() and not self.pin_gate("印鑑データの書き出し"):
             return
         path, _ = QFileDialog.getSaveFileName(self, "印鑑データをエクスポート", "stamps.json", "JSON (*.json)")
@@ -455,6 +477,7 @@ class StampDock(QWidget):
 
     def settings(self) -> dict:
         self.sync_date()
+        self.sync_library()
         s = self.current_stamp()
         size = self.sp_size.value()
         return {
