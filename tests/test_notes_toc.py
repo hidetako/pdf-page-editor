@@ -38,6 +38,13 @@ def wait(ms=50):
     QTest.qWait(ms)
 
 
+def painted(page):
+    """白いページに描かれているものの範囲（表示座標）。"""
+    px = page.get_pixmap(dpi=144, alpha=False)
+    ys, xs = np.nonzero((np.frombuffer(px.samples, np.uint8).reshape(px.height, px.width, px.n) != 255).any(axis=2))
+    return xs.min() / 2, ys.min() / 2, (xs.max() + 1) / 2, (ys.max() + 1) / 2
+
+
 def main():
     qapp = QApplication.instance() or QApplication([])
     pdf_toc = os.path.join(_TMP, "toc.pdf")
@@ -62,6 +69,23 @@ def main():
     out = os.path.join(_TMP, "o.pdf"); m.save(out)
     d = fitz.open(out); assert [a.type[1] for a in d[1].annots()] == ["Text"] and len(d.get_toc()) == 3; d.close()
     m.close()
+    # 回したページでも、付箋の絵は押した点を左上に描かれ、当たり判定・移動も絵の位置と合う（PyMuPDF の版によらない）
+    for rot in (0, 90, 180, 270):
+        d = fitz.open(); d.new_page(width=595, height=842); blank = os.path.join(_TMP, f"blank{rot}.pdf"); d.save(blank); d.close()
+        m = PdfModel(); m.open(blank); m.doc[0].set_rotation(rot)
+        x = m.add_note(0, (300, 100), "確認")
+        pos = (300, 100)
+        for tl in ((300, 100), (320, 130), (310, 135)):     # 1 回目は置いたまま、あとは動かす
+            x = m.move_annot(0, x, tl[0] - pos[0], tl[1] - pos[1])
+            pos = tl
+            want = (tl[0], tl[1], tl[0] + 16, tl[1] + 16)
+            seen = painted(m.doc[0]); r = m.note_at(0, (tl[0] + 5, tl[1] + 5))["rect"]
+            assert all(abs(a - b) <= 1 for a, b in zip(seen, want)), (rot, "絵の位置", seen, want)
+            assert all(abs(a - b) <= 0.1 for a, b in zip(r, want)), (rot, "当たり判定の範囲", r, want)
+            assert m.note_at(0, (tl[0] - 2, tl[1] + 5)) is None and m.note_at(0, (tl[0] + 5, tl[1] - 2)) is None
+            m.update_note(0, x, "済")       # 書き直しても動かない
+            assert painted(m.doc[0]) == seen, rot
+        m.close()
     print("  model: notes / toc OK")
 
     # ---- モデル: 注釈（マーカー・テキスト注釈・既存注釈の編集）。回転ページでも表示座標で扱える

@@ -1,6 +1,6 @@
-# PyMuPDF 2.3 で注釈の位置・大きさの扱いが変わり、付箋(回転したページ)と図形の枠の計算が合わなくなる
-# (tests/test_notes_toc.py・tests/test_write.py が通らない)。アプリ側を合わせるまで 2.2 までにとどめる
-PyMuPDF>=1.24,<2.3
+# PyMuPDF 2.3 で annot.rect の意味が変わった（見えている範囲は annot.bounds）。pdfmodel._annot_bounds が両方の版に合わせる
+# （2.2 と 2.3 で全テストを確認済み）
+PyMuPDF>=1.24
 PySide6-Essentials>=6.6
 numpy>=1.26
 truststore>=0.10

@@ -448,7 +448,7 @@ class PdfModel:
             info = annot.info
             out.append({
                 "xref": annot.xref,
-                "rect": (annot.rect * page.rotation_matrix).normalize(),
+                "rect": (_annot_bounds(annot) * page.rotation_matrix).normalize(),
                 "text": info.get("content", ""),
                 "title": info.get("title", ""),
             })
@@ -523,7 +523,7 @@ class PdfModel:
                 "xref": annot.xref,
                 "type": t,
                 "kind": ANNOT_KINDS.get(t, annot.type[1]),
-                "rect": (annot.rect * page.rotation_matrix).normalize(),
+                "rect": (_annot_bounds(annot) * page.rotation_matrix).normalize(),
                 "text": info.get("content", ""),
                 "title": info.get("title", ""),
                 "movable": t not in FIXED_TYPES,
@@ -769,7 +769,7 @@ class PdfModel:
         page = doc[index]
         annot = self._find_annot(page, xref)
         old = _ppe(doc, xref) or {}
-        disp = (annot.rect * page.rotation_matrix).normalize()
+        disp = (_annot_bounds(annot) * page.rotation_matrix).normalize()
         info = annot.info
         cur_text = info.get("content", "")
         title = info.get("title", "")
@@ -797,17 +797,10 @@ class PdfModel:
         page = doc[index]
         if (_ppe(doc, xref) or {}).get("rot", page.rotation) != page.rotation:
             return False                        # 書いたあとにページを回したものは、正立するように作り直す
-        r = (self._find_annot(page, xref).rect * page.rotation_matrix).normalize()
+        r = (_annot_bounds(self._find_annot(page, xref)) * page.rotation_matrix).normalize()
         dx = max(-r.x0, min(dx, page.rect.width - r.x1)) if r.width < page.rect.width else -r.x0
         dy = max(-r.y0, min(dy, page.rect.height - r.y1)) if r.height < page.rect.height else -r.y0
-        d = fitz.Point(dx, dy) * page.derotation_matrix - fitz.Point(0, 0) * page.derotation_matrix
-        kind, value = doc.xref_get_key(xref, "Rect")
-        try:
-            x0, y0, x1, y1 = (float(v) for v in value.strip("[]").split())
-        except ValueError:
-            return False
-        doc.xref_set_key(xref, "Rect", f"[{x0 + d.x:g} {y0 - d.y:g} {x1 + d.x:g} {y1 - d.y:g}]")     # PDF の縦軸は上向き
-        return True
+        return _shift_rect(doc, page, xref, dx, dy)
 
     # ---- 差し替え枠
     def fields(self) -> list[dict]:
@@ -935,7 +928,7 @@ class PdfModel:
             col, size = _parse_da(doc.xref_get_key(xref, "DA")[1])
             if fontsize is not None and fontsize != size:
                 k = fontsize / (size or fontsize)
-                r = (annot.rect * page.rotation_matrix).normalize()   # 表示上の左上を固定して拡縮
+                r = (_annot_bounds(annot) * page.rotation_matrix).normalize()   # 表示上の左上を固定して拡縮
                 disp = fitz.Rect(r.x0, r.y0, r.x0 + r.width * k, r.y0 + r.height * k)
                 annot.set_rect((disp * page.derotation_matrix).normalize())
             annot.update(fontname="japan", fontsize=fontsize or size, text_color=color or col)
@@ -981,7 +974,7 @@ class PdfModel:
             raise ValueError(f"{ANNOT_KINDS.get(annot.type[0], 'この注釈')}は移動できません。")
         if abs(dx) < 0.01 and abs(dy) < 0.01:
             return xref
-        disp = (annot.rect * page.rotation_matrix).normalize()
+        disp = (_annot_bounds(annot) * page.rotation_matrix).normalize()
         del annot, page
         return self._transform_annot(index, xref, disp + (dx, dy, dx, dy))
 
@@ -1009,7 +1002,7 @@ class PdfModel:
         annot = self._find_annot(page, xref)
         t = annot.type[0]
         rot, der = page.rotation_matrix, page.derotation_matrix
-        old_disp = (annot.rect * rot).normalize()
+        old_disp = (_annot_bounds(annot) * rot).normalize()
         self._push_undo()
         self.modified = True
         if t == fitz.PDF_ANNOT_FREE_TEXT and _ppe(doc, xref) is not None:
@@ -1049,6 +1042,13 @@ class PdfModel:
                 new = self._make_line(page, [tr(verts[0]), tr(verts[-1])], ends or (0, 0), stroke, width, opacity, title, content,
                                       dashes, fill)
             return new.xref
+        if not resize and annot.flags & fitz.PDF_ANNOT_IS_NO_ROTATE and _shift_rect(
+                doc, page, xref, new_disp.x0 - old_disp.x0, new_disp.y0 - old_disp.y0):
+            # 付箋など、ページを回しても正立する注釈: 回したページでは、見えている範囲と PDF の中の枠の位置・縦横が違う。
+            # 見えている範囲を枠として設定するとその差だけずれるので、枠をそのまま平行移動する
+            if t == fitz.PDF_ANNOT_TEXT:
+                annot.update()
+            return xref
         # 四角・丸は線の太さぶん外枠が広がっている（/RD）。その分を引いた枠を設定する
         target = (new_disp * der).normalize()
         if t in (fitz.PDF_ANNOT_SQUARE, fitz.PDF_ANNOT_CIRCLE):
@@ -1316,6 +1316,29 @@ def _clean_spec(spec: dict) -> dict:
         else:
             del out["field"]
     return out
+
+
+def _annot_bounds(annot) -> fitz.Rect:
+    """注釈が見えている範囲（回転前のページ座標）。線の太さと、回したページでも正立する付箋の位置を含む。
+
+    PyMuPDF 2.2 までの annot.rect はこの範囲だったが、2.3 からは「四角・丸は線の太さを除いた図形の枠」
+    「付箋は回転を考えない枠」に変わり、見えている範囲は annot.bounds になった。どちらの版でも同じ範囲を返す。
+    注釈の枠は annot.rect ではなく、必ずこれで読む（set_rect に渡すのは、どちらの版でも線の太さを除いた枠）。
+    """
+    bounds = getattr(annot, "bounds", None)
+    return fitz.Rect(annot.rect if bounds is None else bounds)
+
+
+def _shift_rect(doc: fitz.Document, page, xref: int, dx: float, dy: float) -> bool:
+    """注釈の枠（PDF の /Rect）を、大きさを変えずに表示座標で (dx, dy) だけ平行移動する。枠が読めなければ何もせず False。"""
+    d = fitz.Point(dx, dy) * page.derotation_matrix - fitz.Point(0, 0) * page.derotation_matrix
+    kind, value = doc.xref_get_key(xref, "Rect")
+    try:
+        x0, y0, x1, y1 = (float(v) for v in value.strip("[]").split())
+    except ValueError:
+        return False
+    doc.xref_set_key(xref, "Rect", f"[{x0 + d.x:g} {y0 - d.y:g} {x1 + d.x:g} {y1 - d.y:g}]")     # PDF の縦軸は上向き
+    return True
 
 
 def _rect_diff(doc: fitz.Document, xref: int) -> tuple[float, float, float, float]:

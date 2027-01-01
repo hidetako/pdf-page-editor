@@ -19,6 +19,7 @@ os.environ["PDFPE_FONT_DIRS"] = _FAKE
 os.environ["PDFPE_FONT_DIRS_ONLY"] = "1"      # 実機のフォントに左右されないようにする（Windows の実フォントは最後に別に試す）
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import numpy as np
 import pymupdf as fitz
 
 import fonts
@@ -229,6 +230,35 @@ def test_model(pdf):
     print("  model: ink / line / shapes / text box on 0-90-180-270° OK")
 
 
+def test_shape_frame():
+    """四角・丸の枠は、線の太さを含めて見えている範囲と合い、何度動かしても大きさが変わらない（PyMuPDF の版によらない）。"""
+    def painted(m):
+        px = m.doc[0].get_pixmap(dpi=144, alpha=False)
+        ys, xs = np.nonzero((np.frombuffer(px.samples, np.uint8).reshape(px.height, px.width, px.n) != 255).any(axis=2))
+        return xs.min() / 2, ys.min() / 2, (xs.max() + 1) / 2, (ys.max() + 1) / 2
+
+    def same(a, b, eps):
+        return all(abs(p - q) <= eps for p, q in zip(a, b))
+
+    blank = os.path.join(_TMP, "blank.pdf")
+    d = fitz.open(); d.new_page(width=595, height=842); d.save(blank); d.close()
+    for rot, kind, width in ((0, "rect", 6), (90, "ellipse", 6), (180, "rect", 2), (270, "rect", 6)):
+        m = PdfModel(); m.open(blank); m.doc[0].set_rotation(rot)
+        x = m.add_shape(0, kind, (300, 100, 400, 160), (1, 0, 0), width)
+        r0 = m.annot_info(0, x)["rect"]
+        assert same(painted(m), r0, 1), (rot, kind, width, painted(m), r0)
+        for _ in range(4):
+            x = m.move_annot(0, x, 5, 10)
+        r1 = m.annot_info(0, x)["rect"]
+        assert same(r1, r0 + (20, 40, 20, 40), 0.1) and same(painted(m), r1, 1), (rot, kind, width, r0, r1, painted(m))
+        tgt = fitz.Rect(r1.x0, r1.y0, r1.x1 + 50, r1.y1 + 30)       # 右下のつまみで広げる
+        x = m.resize_annot(0, x, tgt)
+        r2 = m.annot_info(0, x)["rect"]
+        assert same(r2, tgt, 0.1) and same(painted(m), tgt, 1), (rot, kind, width, tgt, r2, painted(m))
+        m.close()
+    print("  model: shape frame matches what is drawn OK")
+
+
 def test_text_box_details(pdf):
     m = PdfModel(); m.open(pdf)
     # ページの右端に近い場所に長い文を書くと、ページの中で折り返す
@@ -428,6 +458,7 @@ def main():
     make_pdf(pdf)
     test_fonts()
     test_model(pdf)
+    test_shape_frame()
     test_text_box_details(pdf)
     test_save_keeps_ids(pdf)
     test_undo_memory(pdf)
