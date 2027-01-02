@@ -583,6 +583,17 @@ def test_print_flag():
     full = ink(); assert ink(for_print=True) == full; a.set_flags(0); assert ink(for_print=True) < full and ink() == full and a.flags == 0
 
 
+def test_notes_not_printed():
+    """付箋は紙に出さない。画面には出し、印刷しても付箋そのものは変わらない。回したページ・ほかの書き込みがあるページでも同じ。"""
+    for rot in (0, 90):
+        d = doc(); d[0].set_rotation(rot); m = load(d); blank = m.render(0).samples
+        x = m.add_note(0, (200, 300), "院内メモ"); flags = [(a.xref, a.flags) for a in m.doc[0].annots()]
+        assert m.render(0).samples != blank and m.render(0, for_print=True).samples == blank, rot
+        assert m.render(0).samples != blank and [(a.xref, a.flags) for a in m.doc[0].annots()] == flags and m.notes_on_page(0)[0]["xref"] == x
+        m.undo(); m.add_shape(0, "rect", (50, 300, 150, 400), width=10); shape = m.render(0).samples; m.add_note(0, (200, 300), "メモ")
+        assert m.render(0, for_print=True).samples == shape, "ほかの書き込みは印刷する"
+
+
 if __name__ == "__main__":
     for name, f in list(globals().items()):
         if name.startswith("test_"):

@@ -1155,11 +1155,12 @@ class PdfModel:
     # ------------------------------------------------------------ 描画
     def render(self, index: int, scale: float = 1.0, max_width: int | None = None, for_print: bool = False):
         """ページを fitz.Pixmap として描画。max_width 指定時はその幅に収める。
-        for_print なら、「印刷しない」とされている注釈（印刷の印が付いていないもの）を描かない。"""
+        for_print なら、付箋と、「印刷しない」とされている注釈（印刷の印が付いていないもの）を描かない。"""
         doc = self._require()
         page = doc[index]
         if for_print:
-            hidden = [(a, a.flags) for a in page.annots() if not a.flags & fitz.PDF_ANNOT_IS_PRINT and a.type[0] not in _SKIP_TYPES]
+            hidden = [(a, a.flags) for a in page.annots() if a.type[0] not in _SKIP_TYPES
+                      and (a.type[0] == fitz.PDF_ANNOT_TEXT or not a.flags & fitz.PDF_ANNOT_IS_PRINT)]
             if hidden:
                 try:
                     for a, flags in hidden:

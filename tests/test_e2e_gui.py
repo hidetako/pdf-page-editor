@@ -2005,6 +2005,12 @@ def main():
     assert not w17.stamp_mode and "印鑑が選ばれていません" in w17.statusBar().currentMessage(); dock17.list.setCurrentRow(max(0, row17))
     # この PC に無い字は、書いたときに知らせる
     w17._ask_text = lambda *a_: "𠮷田"; w17.add_text_at(0, (60, 400)); assert "𠮷" in infos17[-1]
+    # 付箋は紙に出ない（画面には出る）
+    d_ = pymupdf.open(); d_.new_page(); note17 = os.path.join(audit_dir, "note.pdf"); d_.save(note17); d_.close()
+    w17.model.modified = False; w17.open_file(note17); w17.model.add_note(0, (100, 100), "院内メモ"); w17.refresh_thumbs(); out17 = os.path.join(audit_dir, "note_print.pdf")
+    pr17 = QPrinter(QPrinter.HighResolution); pr17.setOutputFormat(QPrinter.PdfFormat); pr17.setOutputFileName(out17); w17.print_pages(pr17, [0])
+    d_ = pymupdf.open(out17); assert d_[0].get_pixmap().is_unicolor and not w17.model.doc[0].get_pixmap().is_unicolor; d_.close()
+    w17.model.modified = False; w17.open_file(multi17)
     # 印刷の中止
     class Prog17:
         def __init__(self, *a_): self.n = 0
